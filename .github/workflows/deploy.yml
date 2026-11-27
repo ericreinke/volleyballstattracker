@@ -1,0 +1,33 @@
+name: Deploy to ericreinke.com/volleyballstats
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.html'
+      - 'vendor/**'
+      - 'deploy/deploy.sh'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # required for AWS OIDC
+  contents: read
+
+concurrency:
+  group: deploy-volleyballstats
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::845131029933:role/github-volleyballstats-deploy
+          aws-region: us-east-1
+
+      - name: Deploy
+        run: bash ./deploy/deploy.sh
