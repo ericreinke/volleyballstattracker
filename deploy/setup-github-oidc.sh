@@ -6,6 +6,9 @@ set -euo pipefail
 
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 REPO="ericreinke/volleyballstattracker"
+# GitHub's OIDC "sub" claim for this repo embeds immutable owner/repo IDs
+# (owner@ownerId/repo@repoId), as observed in CloudTrail. Both formats are allowed.
+REPO_IMMUTABLE="ericreinke@35472210/volleyballstattracker@1473796388"
 ROLE_NAME="github-volleyballstats-deploy"
 BUCKET="ericreinke.com"
 PREFIX="volleyballstats"
@@ -31,7 +34,10 @@ cat > "$TMP/trust.json" <<EOF
     "Condition": {
       "StringEquals": {
         "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-        "token.actions.githubusercontent.com:sub": "repo:${REPO}:ref:refs/heads/main"
+        "token.actions.githubusercontent.com:sub": [
+          "repo:${REPO}:ref:refs/heads/main",
+          "repo:${REPO_IMMUTABLE}:ref:refs/heads/main"
+        ]
       }
     }
   }]

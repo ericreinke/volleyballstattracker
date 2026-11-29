@@ -43,54 +43,70 @@ const STORAGE_KEY = 'vbst.match.v1';
 const REQUIRED_ACTIVE = 6;
 const POSITIONS = ['OH', 'MB', 'S', 'OPP', 'L', 'DS'];
 
-// tone: pos = positive terminal (green), err = error (red), neu = in-play / continuation (neutral)
-const SECTIONS = [
-  { key: 'serve', label: 'Serve', accent: 'border-l-sky-500 text-sky-700', band: 'bg-sky-50/50',
+// tone: neu = in-play (grey), pos = point won (green), err = point lost (red), flt = referee fault (amber)
+const ACTION_COLUMNS = [
+  { key: 'in_play', label: 'In Play', endsRally: null, header: 'text-slate-600 border-slate-300 bg-slate-100/80',
+    actions: [
+      { type: 'PASS_1', label: '1-pass', tone: 'neu' },
+      { type: 'PASS_2', label: '2-pass', tone: 'neu' },
+      { type: 'PASS_3', label: '3-pass', tone: 'neu' },
+      { type: 'ATTACK_IN', label: 'Hit', tone: 'neu' },
+    ] },
+  { key: 'point_won', label: 'Point Won', endsRally: 'us', header: 'text-emerald-700 border-emerald-300 bg-emerald-50/80',
     actions: [
       { type: 'ACE', label: 'Ace', tone: 'pos' },
-      { type: 'SERVE_IN', label: 'Serve In', tone: 'neu' },
-      { type: 'SERVE_OUT', label: 'Serve Out', tone: 'err' },
+      { type: 'ATTACK_KILL', label: 'Kill', tone: 'pos' },
+      { type: 'TIP_KILL', label: 'Tip', tone: 'pos' },
+      { type: 'DUMP_KILL', label: 'Dump', tone: 'pos' },
+      { type: 'BLOCK_SOLO', label: 'Block', tone: 'pos' },
+      { type: 'DOWNBALL_KILL', label: 'Downball', tone: 'pos' },
     ] },
-  { key: 'pass', label: 'Serve Receive', accent: 'border-l-violet-500 text-violet-700', band: 'bg-violet-50/50',
+  { key: 'point_lost', label: 'Point Lost', endsRally: 'opp', header: 'text-rose-700 border-rose-300 bg-rose-50/80',
     actions: [
-      { type: 'PASS_0', label: 'Pass 0', tone: 'err' },
-      { type: 'PASS_1', label: 'Pass 1', tone: 'neu' },
-      { type: 'PASS_2', label: 'Pass 2', tone: 'neu' },
-      { type: 'PASS_3', label: 'Pass 3', tone: 'pos' },
-    ] },
-  { key: 'set', label: 'Setting', accent: 'border-l-amber-500 text-amber-700', band: 'bg-amber-50/50',
-    actions: [
-      { type: 'SET_CLEAN', label: 'Clean Set', tone: 'neu' },
+      { type: 'PASS_0', label: '0-pass', tone: 'err' },
+      { type: 'SERVE_OUT', label: 'Service Error', tone: 'err' },
+      { type: 'ATTACK_ERROR', label: 'Hitting Error', tone: 'err' },
       { type: 'SET_ERROR', label: 'Setting Error', tone: 'err' },
     ] },
-  { key: 'attack', label: 'Hitting', accent: 'border-l-orange-500 text-orange-700', band: 'bg-orange-50/50',
+  { key: 'faults', label: 'Faults', endsRally: 'opp', header: 'text-amber-800 border-amber-300 bg-amber-50/80',
     actions: [
-      { type: 'ATTACK_KILL', label: 'Attack Kill', tone: 'pos' },
-      { type: 'ATTACK_IN', label: 'Attack In-Play', tone: 'neu' },
-      { type: 'ATTACK_ERROR', label: 'Attack Error', tone: 'err' },
-    ] },
-  { key: 'block', label: 'Blocking', accent: 'border-l-indigo-500 text-indigo-700', band: 'bg-indigo-50/50',
-    actions: [
-      { type: 'BLOCK_SOLO', label: 'Block Solo', tone: 'pos' },
-      { type: 'BLOCK_ASSIST', label: 'Block Assist', tone: 'neu' },
-    ] },
-  { key: 'defense', label: 'Defense', accent: 'border-l-teal-500 text-teal-700', band: 'bg-teal-50/50',
-    actions: [
-      { type: 'DIG', label: 'Dig', tone: 'neu' },
+      { type: 'FAULT_NET', label: 'Net Touch', tone: 'flt' },
+      { type: 'FAULT_UNDER', label: 'Under', tone: 'flt' },
+      { type: 'FAULT_FOOT', label: 'Foot Fault', tone: 'flt' },
+      { type: 'FAULT_BACKROW', label: 'Backrow Attack', tone: 'flt' },
+      { type: 'FAULT_LIFT', label: 'Lift', tone: 'flt' },
+      { type: 'FAULT_REACH', label: 'Reach Over', tone: 'flt' },
     ] },
 ];
 
+const OPPONENT_ACTIONS = [
+  { type: 'OPP_EARNED', outcome: 'opp_earned', label: 'Opponent Earned', tone: 'err', winner: 'opp' },
+  { type: 'OPP_ERROR', outcome: 'opp_error', label: 'Opponent Error', tone: 'pos', winner: 'us' },
+];
+const OUTCOME_LABELS = { opp_earned: 'Opponent Earned', opp_error: 'Opponent Error' };
+
+const EXTRA_ACTIONS = [
+  { type: 'BLOCK_ASSIST', label: 'Block Assist', tone: 'pos', section: 'point_won' },
+  { type: 'SERVE_IN', label: 'Serve In', tone: 'neu', section: 'legacy' },
+  { type: 'SET_CLEAN', label: 'Clean Set', tone: 'neu', section: 'legacy' },
+  { type: 'DIG', label: 'Dig', tone: 'neu', section: 'legacy' },
+];
+
 const ACTION_INFO = {};
-SECTIONS.forEach(s => s.actions.forEach(a => { ACTION_INFO[a.type] = { ...a, section: s.key }; }));
+ACTION_COLUMNS.forEach(col => col.actions.forEach(a => { ACTION_INFO[a.type] = { ...a, section: col.key }; }));
+EXTRA_ACTIONS.forEach(a => { if (!ACTION_INFO[a.type]) ACTION_INFO[a.type] = a; });
 const ACTION_TYPES = Object.keys(ACTION_INFO);
-const ERROR_ACTIONS = new Set(['SERVE_OUT', 'PASS_0', 'SET_ERROR', 'ATTACK_ERROR']);
+const KILL_ACTIONS = new Set(['ATTACK_KILL', 'TIP_KILL', 'DUMP_KILL', 'DOWNBALL_KILL']);
+const FAULT_ACTIONS = new Set(['FAULT_NET', 'FAULT_UNDER', 'FAULT_FOOT', 'FAULT_BACKROW', 'FAULT_LIFT', 'FAULT_REACH']);
+const ERROR_ACTIONS = new Set(['SERVE_OUT', 'PASS_0', 'SET_ERROR', 'ATTACK_ERROR', ...FAULT_ACTIONS]);
 
 const TONE_BTN = {
+  neu: 'border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200 hover:border-slate-400',
   pos: 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 hover:border-emerald-400',
   err: 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100 hover:border-rose-400',
-  neu: 'border-slate-300 bg-white text-slate-700 hover:bg-blue-50 hover:border-blue-300',
+  flt: 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 hover:border-amber-400',
 };
-const TONE_DOT = { pos: 'bg-emerald-400', err: 'bg-rose-400', neu: 'bg-slate-400' };
+const TONE_DOT = { neu: 'bg-slate-400', pos: 'bg-emerald-400', err: 'bg-rose-400', flt: 'bg-amber-400' };
 
 /* ============================================================
    State helpers
@@ -128,7 +144,7 @@ function loadState() {
       rallies: Array.isArray(s.rallies)
         ? s.rallies
             .filter(r => r && Array.isArray(r.actions) && (r.winner === 'us' || r.winner === 'opp'))
-            .map(r => ({ id: r.id || uid(), winner: r.winner, committedAt: r.committedAt || 0, actions: r.actions.filter(isValidAction) }))
+            .map(r => ({ id: r.id || uid(), winner: r.winner, outcome: r.outcome || null, committedAt: r.committedAt || 0, actions: r.actions.filter(isValidAction) }))
         : [],
       currentRally: Array.isArray(s.currentRally) ? s.currentRally.filter(isValidAction) : [],
       video: { ...d.video, ...(s.video || {}) },
@@ -163,6 +179,19 @@ function reducer(state, action) {
     case 'ADD_ACTION':
       if (!lineupStatus(state.players).valid) return state;
       return { ...state, currentRally: [...state.currentRally, { playerId: action.playerId, actionType: action.actionType, timestamp: Date.now() }] };
+    case 'ADD_AND_END_RALLY': {
+      if (!lineupStatus(state.players).valid) return state;
+      const now = Date.now();
+      const added = Array.isArray(action.items)
+        ? action.items.map(it => ({ playerId: it.playerId, actionType: it.actionType, timestamp: now }))
+        : [{ playerId: action.playerId, actionType: action.actionType, timestamp: now }];
+      const nextActions = [...state.currentRally, ...added];
+      return {
+        ...state,
+        rallies: [...state.rallies, { id: uid(), winner: action.winner, outcome: null, actions: nextActions, committedAt: now }],
+        currentRally: [],
+      };
+    }
     case 'UNDO_ACTION':
       return { ...state, currentRally: state.currentRally.slice(0, -1) };
     case 'CLEAR_RALLY':
@@ -171,7 +200,7 @@ function reducer(state, action) {
       if (!lineupStatus(state.players).valid) return state;
       return {
         ...state,
-        rallies: [...state.rallies, { id: uid(), winner: action.winner, actions: state.currentRally, committedAt: Date.now() }],
+        rallies: [...state.rallies, { id: uid(), winner: action.winner, outcome: action.outcome || null, actions: state.currentRally, committedAt: Date.now() }],
         currentRally: [],
       };
     case 'UNDO_RALLY':
@@ -214,7 +243,7 @@ function computeStats(rallies) {
   rallies.forEach(r => {
     r.actions.forEach((a, i) => {
       get(a.playerId)[a.actionType] += 1;
-      if (a.actionType === 'ATTACK_KILL' && i > 0) {
+      if (KILL_ACTIONS.has(a.actionType) && i > 0) {
         const prev = r.actions[i - 1];
         if (prev.playerId !== a.playerId && !ERROR_ACTIONS.has(prev.actionType)) get(prev.playerId).AST += 1;
       }
@@ -224,43 +253,41 @@ function computeStats(rallies) {
 }
 
 function derive(c) {
-  const K = c.ATTACK_KILL, E = c.ATTACK_ERROR;
+  const K = c.ATTACK_KILL + c.TIP_KILL + c.DUMP_KILL + c.DOWNBALL_KILL;
+  const E = c.ATTACK_ERROR;
   const TA = K + c.ATTACK_IN + E;
   const BLK = c.BLOCK_SOLO + 0.5 * c.BLOCK_ASSIST;
-  const TSA = c.ACE + c.SERVE_IN + c.SERVE_OUT;
   const REC = c.PASS_0 + c.PASS_1 + c.PASS_2 + c.PASS_3;
+  const FLT = c.FAULT_NET + c.FAULT_UNDER + c.FAULT_FOOT + c.FAULT_BACKROW + c.FAULT_LIFT + c.FAULT_REACH;
   return {
-    K, HIT: TA ? (K - E) / TA : null, AST: c.AST, SA: c.ACE, DIG: c.DIG, BLK, TP: K + c.ACE + BLK,
-    SRV: TSA ? (c.ACE + c.SERVE_IN) / TSA : null, SE: c.SERVE_OUT, TSA,
+    K, HIT: TA ? (K - E) / TA : null, AST: c.AST, SA: c.ACE, BLK, TP: K + c.ACE + BLK,
     PAVG: REC ? (c.PASS_1 + 2 * c.PASS_2 + 3 * c.PASS_3) / REC : null, REC,
-    E, TA, CS: c.SET_CLEAN, SETE: c.SET_ERROR, BS: c.BLOCK_SOLO, BA: c.BLOCK_ASSIST,
+    E, TA,
+    BS: c.BLOCK_SOLO, BA: c.BLOCK_ASSIST,
+    SE: c.SERVE_OUT, SETE: c.SET_ERROR, FLT,
   };
 }
 
 const fmtInt = v => (Number.isInteger(v) ? String(v) : v.toFixed(1));
 const fmtHit = v => (v == null ? '-' : v.toFixed(3).replace(/^(-?)0\./, '$1.'));
-const fmtPct = v => (v == null ? '-' : (v * 100).toFixed(1) + '%');
 const fmtAvg = v => (v == null ? '-' : v.toFixed(2));
 
 const COLUMNS = [
-  { key: 'K', label: 'K', title: 'Kills', group: 'Box Score', fmt: fmtInt },
+  { key: 'K', label: 'K', title: 'Kills (Kill + Tip + Dump + Downball)', group: 'Box Score', fmt: fmtInt },
   { key: 'HIT', label: 'HIT%', title: 'Hitting % = (K - E) / TA', group: 'Box Score', fmt: fmtHit },
   { key: 'AST', label: 'AST', title: 'Assists (auto-credited touch before a kill)', group: 'Box Score', fmt: fmtInt },
   { key: 'SA', label: 'SA', title: 'Service Aces', group: 'Box Score', fmt: fmtInt },
-  { key: 'DIG', label: 'DIG', title: 'Digs', group: 'Box Score', fmt: fmtInt },
   { key: 'BLK', label: 'BLK', title: 'Total Blocks = Solo + 0.5 x Assist', group: 'Box Score', fmt: fmtInt },
   { key: 'TP', label: 'TP', title: 'Total Points = K + SA + BLK', group: 'Box Score', fmt: fmtInt },
-  { key: 'SRV', label: 'Serve %', title: '(Ace + Serve In) / Total Serves', group: 'Serving', fmt: fmtPct },
-  { key: 'SE', label: 'SE', title: 'Service Errors (Serve Out)', group: 'Serving', fmt: fmtInt },
-  { key: 'TSA', label: 'TSA', title: 'Total Serve Attempts', group: 'Serving', fmt: fmtInt },
   { key: 'PAVG', label: 'Pass Avg', title: '(0xP0 + 1xP1 + 2xP2 + 3xP3) / Total Passes', group: 'Passing', fmt: fmtAvg },
-  { key: 'REC', label: 'REC', title: 'Total Serve Receptions', group: 'Passing', fmt: fmtInt },
-  { key: 'E', label: 'E', title: 'Attack Errors', group: 'Attacking', fmt: fmtInt },
-  { key: 'TA', label: 'TA', title: 'Total Attack Attempts', group: 'Attacking', fmt: fmtInt },
-  { key: 'CS', label: 'Clean Sets', title: 'Clean Sets', group: 'Setting', fmt: fmtInt },
-  { key: 'SETE', label: 'Set Err', title: 'Setting Errors', group: 'Setting', fmt: fmtInt },
+  { key: 'REC', label: 'REC', title: 'Total Passes', group: 'Passing', fmt: fmtInt },
+  { key: 'E', label: 'E', title: 'Hitting Errors', group: 'Attacking', fmt: fmtInt },
+  { key: 'TA', label: 'TA', title: 'Total Attack Attempts (K + Hit + E)', group: 'Attacking', fmt: fmtInt },
   { key: 'BS', label: 'BS', title: 'Block Solos', group: 'Blocking', fmt: fmtInt },
   { key: 'BA', label: 'BA', title: 'Block Assists', group: 'Blocking', fmt: fmtInt },
+  { key: 'SE', label: 'SE', title: 'Service Errors', group: 'Errors & Faults', fmt: fmtInt },
+  { key: 'SETE', label: 'Set Err', title: 'Setting Errors', group: 'Errors & Faults', fmt: fmtInt },
+  { key: 'FLT', label: 'Faults', title: 'Referee Faults (Net, Under, Foot, Backrow, Lift, Reach)', group: 'Errors & Faults', fmt: fmtInt },
 ];
 
 const COLUMN_GROUPS = COLUMNS.reduce((acc, c) => {
@@ -473,7 +500,7 @@ function Scoreboard({ teamNames, score, status, rallyNumber, onOpenRoster, onRes
   );
 }
 
-function StagingBar({ currentRally, playersById, rallyNumber, valid, teamNames, hasRallies, dispatch, onUndoRally }) {
+function StagingBar({ currentRally, playersById, rallyNumber, hasRallies, dispatch, onUndoRally }) {
   const scrollRef = useRef(null);
   useEffect(() => {
     if (scrollRef.current) scrollRef.current.scrollLeft = scrollRef.current.scrollWidth;
@@ -488,7 +515,7 @@ function StagingBar({ currentRally, playersById, rallyNumber, valid, teamNames, 
           <span className="shrink-0 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Rally #{rallyNumber}</span>
           <div ref={scrollRef} className="thin-scroll flex min-h-[2.25rem] flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap rounded-md bg-slate-950/60 px-2 py-1">
             {empty ? (
-              <span className="text-sm italic text-slate-500">No actions queued. Tap stat buttons below.</span>
+              <span className="text-sm italic text-slate-500">No actions queued. Select a player, then tap an action below — or tap an Opponent button.</span>
             ) : currentRally.map((a, i) => {
               const info = ACTION_INFO[a.actionType];
               const p = playersById[a.playerId];
@@ -509,11 +536,6 @@ function StagingBar({ currentRally, playersById, rallyNumber, valid, teamNames, 
           <button type="button" disabled={empty} onClick={() => dispatch({ type: 'UNDO_ACTION' })} className={`${btn} bg-slate-700 hover:bg-slate-600`}>↶ Undo Last Action</button>
           <button type="button" disabled={empty} onClick={() => dispatch({ type: 'CLEAR_RALLY' })} className={`${btn} bg-slate-700 hover:bg-slate-600`}>Clear Rally</button>
           <span className="mx-1 hidden h-6 w-px bg-slate-600 sm:block" />
-          <button type="button" disabled={!valid} onClick={() => dispatch({ type: 'END_RALLY', winner: 'us' })}
-            className={`${btn} bg-emerald-600 px-4 py-2 text-sm hover:bg-emerald-500`}>Point: {teamNames.us}</button>
-          <button type="button" disabled={!valid} onClick={() => dispatch({ type: 'END_RALLY', winner: 'opp' })}
-            className={`${btn} bg-rose-600 px-4 py-2 text-sm hover:bg-rose-500`}>Point: {teamNames.opp}</button>
-          <span className="mx-1 hidden h-6 w-px bg-slate-600 sm:block" />
           <button type="button" disabled={!hasRallies} onClick={onUndoRally} className={`${btn} text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-400/10`}>↶ Undo Last Rally</button>
         </div>
       </div>
@@ -521,7 +543,9 @@ function StagingBar({ currentRally, playersById, rallyNumber, valid, teamNames, 
   );
 }
 
-function ActionButton({ action, disabled, onClick }) {
+const STAT_BTN_SIZE = 'w-32 h-14 sm:w-36 sm:h-14 md:w-40 md:h-14 shrink-0';
+
+function ActionButton({ action, disabled, awaitingPlayer, onClick }) {
   const [flash, setFlash] = useState(false);
   const timer = useRef();
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -535,16 +559,39 @@ function ActionButton({ action, disabled, onClick }) {
         clearTimeout(timer.current);
         timer.current = setTimeout(() => setFlash(false), 220);
       }}
-      className={`min-h-[2.1rem] select-none rounded-md border px-1.5 py-1 text-xs font-medium leading-tight transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${TONE_BTN[action.tone]} ${flash ? 'ring-2 ring-blue-500 ring-offset-1' : ''}`}
+      className={`${STAT_BTN_SIZE} flex items-center justify-center select-none rounded-lg border px-2 text-center text-xs sm:text-sm font-semibold leading-tight transition active:scale-95 disabled:cursor-not-allowed ${awaitingPlayer ? 'disabled:opacity-55' : 'disabled:opacity-40'} ${TONE_BTN[action.tone]} ${flash ? 'ring-2 ring-blue-500 ring-offset-1' : ''}`}
     >
       {action.label}
     </button>
   );
 }
 
-function ActionGrid({ status, currentRally, maxHeight, dispatch, onOpenRoster }) {
+function ActionGrid({ status, currentRally, maxHeight, teamNames, dispatch, onOpenRoster, showToast }) {
   const { lineup, valid } = status;
-  const cols = Math.max(lineup.length, 1);
+  const [selectedPlayerIds, setSelectedPlayerIds] = useState([]);
+
+  const selectedPlayers = useMemo(() => {
+    if (!valid) return [];
+    const byId = new Map(lineup.map(p => [p.id, p]));
+    return selectedPlayerIds.map(id => byId.get(id)).filter(Boolean);
+  }, [valid, lineup, selectedPlayerIds]);
+
+  const selectedSet = useMemo(() => new Set(selectedPlayers.map(p => p.id)), [selectedPlayers]);
+  const isMultiSelect = selectedPlayers.length > 1;
+
+  useEffect(() => {
+    if (selectedPlayerIds.length !== selectedPlayers.length) {
+      setSelectedPlayerIds(selectedPlayers.map(p => p.id));
+    }
+  }, [selectedPlayerIds, selectedPlayers]);
+
+  useEffect(() => {
+    if (selectedPlayerIds.length === 0) return;
+    const onKeyDown = e => { if (e.key === 'Escape') setSelectedPlayerIds([]); };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedPlayerIds.length]);
+
   const rallyCounts = useMemo(() => {
     const c = {};
     currentRally.forEach(a => { c[a.playerId] = (c[a.playerId] || 0) + 1; });
@@ -558,6 +605,40 @@ function ActionGrid({ status, currentRally, maxHeight, dispatch, onOpenRoster })
     parts.push('Exactly 6 named players must be Active to record actions.');
     message = parts.join(' ');
   }
+
+  const togglePlayer = id => {
+    setSelectedPlayerIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+  };
+
+  const handleActionClick = (action, endsRally) => {
+    if (!valid || selectedPlayers.length === 0) return;
+    if (isMultiSelect) {
+      if (action.type !== 'BLOCK_SOLO') return;
+      dispatch({
+        type: 'ADD_AND_END_RALLY',
+        items: selectedPlayers.map(p => ({ playerId: p.id, actionType: 'BLOCK_ASSIST' })),
+        winner: 'us',
+      });
+      showToast(`Point: ${teamNames.us} (Block Assist: ${selectedPlayers.map(p => p.name).join(', ')})`);
+      setSelectedPlayerIds([]);
+      return;
+    }
+    const player = selectedPlayers[0];
+    if (endsRally) {
+      dispatch({ type: 'ADD_AND_END_RALLY', playerId: player.id, actionType: action.type, winner: endsRally });
+      showToast(`Point: ${endsRally === 'us' ? teamNames.us : teamNames.opp} (${player.name}: ${action.label})`);
+    } else {
+      dispatch({ type: 'ADD_ACTION', playerId: player.id, actionType: action.type });
+    }
+    setSelectedPlayerIds([]);
+  };
+
+  const handleOpponentClick = oppAction => {
+    if (!valid || isMultiSelect) return;
+    dispatch({ type: 'END_RALLY', winner: oppAction.winner, outcome: oppAction.outcome });
+    showToast(`Point: ${oppAction.winner === 'us' ? teamNames.us : teamNames.opp} (${oppAction.label})`);
+    setSelectedPlayerIds([]);
+  };
 
   return (
     <section className="overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-slate-200">
@@ -573,39 +654,118 @@ function ActionGrid({ status, currentRally, maxHeight, dispatch, onOpenRoster })
             No active players yet. <button type="button" onClick={onOpenRoster} className="font-semibold text-blue-600 underline">Set up your roster</button> to begin.
           </div>
         ) : (
-          <div className="grid" style={{ gridTemplateColumns: `7rem repeat(${cols}, minmax(9.5rem, 1fr))` }}>
-            <div className="sticky left-0 top-0 z-20 border-b border-r border-slate-200 bg-slate-50 px-2 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Action</div>
-            {lineup.map(p => (
-              <div key={p.id} className="sticky top-0 z-10 border-b border-r border-slate-200 bg-slate-50 px-2 py-2 last:border-r-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="truncate text-sm font-bold text-slate-800" title={p.name}>{p.name}</span>
-                  {p.position && <span className="shrink-0 rounded bg-slate-200 px-1.5 text-[10px] font-semibold text-slate-600">{p.position}</span>}
-                </div>
-                <div className="text-[11px] text-slate-400">{rallyCounts[p.id] ? `${rallyCounts[p.id]} in rally` : '\u00A0'}</div>
+          <div className="flex min-w-max">
+            {/* Left column: Players */}
+            <div className="sticky left-0 z-10 flex shrink-0 flex-col border-r border-slate-200 bg-slate-50 p-3">
+              <div className="mb-2.5 flex items-center justify-between px-0.5">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">1. Players</span>
+                {selectedPlayers.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPlayerIds([])}
+                    className="text-[11px] font-semibold text-blue-600 hover:underline"
+                  >
+                    Clear
+                  </button>
+                )}
               </div>
-            ))}
-            {SECTIONS.map(s => (
-              <React.Fragment key={s.key}>
-                <div className={`sticky left-0 z-[5] flex items-start border-b border-l-4 border-r border-slate-200 bg-white px-2 py-2 text-xs font-bold uppercase tracking-wide ${s.accent}`}>
-                  {s.label}
-                </div>
-                {lineup.map(p => (
-                  <div key={p.id} className={`border-b border-r border-slate-200 p-1.5 last:border-r-0 ${s.band}`}>
-                    <div className="grid grid-cols-2 gap-1">
-                      {s.actions.map((a, i) => (
-                        <div key={a.type} className={`grid ${s.actions.length % 2 === 1 && i === s.actions.length - 1 ? 'col-span-2' : ''}`}>
-                          <ActionButton
-                            action={a}
-                            disabled={!valid}
-                            onClick={() => dispatch({ type: 'ADD_ACTION', playerId: p.id, actionType: a.type })}
-                          />
-                        </div>
-                      ))}
+              <div className="flex flex-col gap-2">
+                {lineup.map(p => {
+                  const isSelected = selectedSet.has(p.id);
+                  const count = rallyCounts[p.id] || 0;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      disabled={!valid}
+                      aria-pressed={isSelected}
+                      onClick={() => togglePlayer(p.id)}
+                      title={p.name}
+                      className={`${STAT_BTN_SIZE} flex flex-col items-center justify-center gap-0.5 select-none rounded-lg border px-2 text-center transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
+                        isSelected
+                          ? 'border-blue-600 bg-blue-600 text-white shadow-sm ring-2 ring-blue-300'
+                          : 'border-slate-300 bg-white text-slate-800 hover:border-blue-400 hover:bg-blue-50/70'
+                      }`}
+                    >
+                      <span className="max-w-full truncate text-xs sm:text-sm font-bold leading-tight">{p.name}</span>
+                      {(p.position || count > 0) && (
+                        <span className="flex items-center gap-1.5 text-[10px] font-semibold leading-none">
+                          {p.position && (
+                            <span className={`rounded px-1.5 py-0.5 ${isSelected ? 'bg-blue-500 text-blue-50' : 'bg-slate-200 text-slate-600'}`}>
+                              {p.position}
+                            </span>
+                          )}
+                          {count > 0 && (
+                            <span className={isSelected ? 'text-blue-100' : 'text-slate-400'}>
+                              {count} in rally
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Right area: Actions */}
+            <div className="flex flex-1 flex-col p-3">
+              <div className="mb-2.5 flex items-center gap-2 px-0.5">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">2. Actions</span>
+                {isMultiSelect ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
+                    Block Assist for {selectedPlayers.map(p => p.name).join(', ')} — click Block
+                  </span>
+                ) : selectedPlayers.length === 1 ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-semibold text-blue-800">
+                    Recording for {selectedPlayers[0].name}
+                    {selectedPlayers[0].position ? ` (${selectedPlayers[0].position})` : ''}
+                  </span>
+                ) : (
+                  <span className="text-xs text-slate-400">Select a player on the left (or multiple for Block Assist)</span>
+                )}
+              </div>
+              <div className="flex items-start gap-3">
+                {ACTION_COLUMNS.map(col => (
+                  <div key={col.key} className="flex shrink-0 flex-col gap-2">
+                    <div className={`rounded-md border px-2 py-1 text-center text-[11px] font-bold uppercase tracking-wider ${col.header}`}>
+                      {col.label}
                     </div>
+                    {col.actions.map(a => {
+                      const isDisabled = !valid || selectedPlayers.length === 0 || (isMultiSelect && a.type !== 'BLOCK_SOLO');
+                      return (
+                        <ActionButton
+                          key={a.type}
+                          action={a}
+                          disabled={isDisabled}
+                          awaitingPlayer={valid && selectedPlayers.length === 0}
+                          onClick={() => handleActionClick(a, col.endsRally)}
+                        />
+                      );
+                    })}
                   </div>
                 ))}
-              </React.Fragment>
-            ))}
+
+                {/* Separated Opponent column (no player selection required) */}
+                <div className="ml-2 flex shrink-0 flex-col gap-2 border-l-2 border-dashed border-slate-200 pl-5">
+                  <div className="rounded-md border border-slate-300 bg-slate-100 px-2 py-1 text-center text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                    Opponent
+                  </div>
+                  {OPPONENT_ACTIONS.map(a => (
+                    <ActionButton
+                      key={a.type}
+                      action={a}
+                      disabled={!valid || isMultiSelect}
+                      awaitingPlayer={false}
+                      onClick={() => handleOpponentClick(a)}
+                    />
+                  ))}
+                  <span className="max-w-[8rem] sm:max-w-[9rem] md:max-w-[10rem] text-center text-[11px] leading-snug text-slate-400">
+                    Ends rally immediately without selecting a player
+                  </span>
+                </div>
+              </div>
+            </div>
           </div>
         )}
       </div>
@@ -763,7 +923,7 @@ function StatsSection({ table, teamNames, score, rallyCount, showToast }) {
                     {r.active && <span className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-emerald-500 align-middle" title="On court" />}
                   </td>
                   {r.cells.map((v, i) => (
-                    <td key={i} className={`px-2 py-1.5 text-center ${i < 7 ? 'text-slate-900' : 'text-slate-600'} ${cellBorder(i)}`}>{v}</td>
+                    <td key={i} className={`px-2 py-1.5 text-center ${i < 6 ? 'text-slate-900' : 'text-slate-600'} ${cellBorder(i)}`}>{v}</td>
                   ))}
                 </tr>
               ))}
@@ -805,8 +965,11 @@ function RallyHistory({ rallies, playersById, teamNames }) {
               </span>
               <span className="w-14 shrink-0 tabular-nums text-xs text-slate-500">{r.us}-{r.opp}</span>
               <span className="min-w-0 flex-1 text-xs text-slate-600">
-                {r.actions.length === 0 ? <em className="text-slate-400">no actions recorded</em> :
-                  r.actions.map(a => `${playersById[a.playerId]?.name.trim() || 'Unknown'}: ${ACTION_INFO[a.actionType].label}`).join(' → ')}
+                {(() => {
+                  const parts = r.actions.map(a => `${playersById[a.playerId]?.name.trim() || 'Unknown'}: ${ACTION_INFO[a.actionType].label}`);
+                  if (r.outcome && OUTCOME_LABELS[r.outcome]) parts.push(OUTCOME_LABELS[r.outcome]);
+                  return parts.length === 0 ? <em className="text-slate-400">no actions recorded</em> : parts.join(' → ');
+                })()}
               </span>
             </li>
           ))}
@@ -1019,8 +1182,6 @@ function App() {
           currentRally={state.currentRally}
           playersById={playersById}
           rallyNumber={state.rallies.length + 1}
-          valid={status.valid}
-          teamNames={state.teamNames}
           hasRallies={state.rallies.length > 0}
           dispatch={dispatch}
           onUndoRally={undoRally}
@@ -1032,8 +1193,10 @@ function App() {
           status={status}
           currentRally={state.currentRally}
           maxHeight={`max(260px, calc(100vh - ${Math.round(headerH)}px - 2rem))`}
+          teamNames={state.teamNames}
           dispatch={dispatch}
           onOpenRoster={openRoster}
+          showToast={showToast}
         />
         <StatsSection table={table} teamNames={state.teamNames} score={score} rallyCount={state.rallies.length} showToast={showToast} />
         <RallyHistory rallies={state.rallies} playersById={playersById} teamNames={state.teamNames} />
