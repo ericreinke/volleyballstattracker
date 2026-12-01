@@ -1,11 +1,16 @@
 <!doctype html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <!-- Local-only guarantee: block all fetch/XHR/WebSocket/beacon traffic and form posts. -->
-  <meta http-equiv="Content-Security-Policy" content="connect-src 'none'; form-action 'none'" />
+  <!-- Allow only Google OAuth / Identity Services network calls; block form posts. -->
+  <meta http-equiv="Content-Security-Policy"
+    content="connect-src https://accounts.google.com https://www.googleapis.com https://oauth2.googleapis.com; form-action 'none'" />
   <title>Volleyball Stat Tracker</title>
+
+  <!-- Google Identity Services (OAuth 2.0 client-side sign-in) -->
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 
   <!-- All libraries are vendored locally: no CDN / remote calls. -->
   <script src="vendor/tailwind.js"></script>
@@ -17,1210 +22,1531 @@
   <script src="vendor/babel.min.js"></script>
 
   <style>
-    html { -webkit-tap-highlight-color: transparent; }
-    .thin-scroll::-webkit-scrollbar { height: 6px; width: 8px; }
-    .thin-scroll::-webkit-scrollbar-thumb { background: rgba(100, 116, 139, .45); border-radius: 9999px; }
-    .thin-scroll::-webkit-scrollbar-track { background: transparent; }
-    @keyframes slideIn { from { transform: translateX(100%); } to { transform: translateX(0); } }
-    @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
-    @keyframes popIn { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
-    .anim-slide { animation: slideIn .2s ease-out; }
-    .anim-fade { animation: fadeIn .15s ease-out; }
-    .anim-pop { animation: popIn .18s ease-out; }
+    html {
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .thin-scroll::-webkit-scrollbar {
+      height: 6px;
+      width: 8px;
+    }
+
+    .thin-scroll::-webkit-scrollbar-thumb {
+      background: rgba(100, 116, 139, .45);
+      border-radius: 9999px;
+    }
+
+    .thin-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    @keyframes slideIn {
+      from {
+        transform: translateX(100%);
+      }
+
+      to {
+        transform: translateX(0);
+      }
+    }
+
+    @keyframes fadeIn {
+      from {
+        opacity: 0;
+      }
+
+      to {
+        opacity: 1;
+      }
+    }
+
+    @keyframes popIn {
+      from {
+        opacity: 0;
+        transform: translateY(6px) scale(.98);
+      }
+
+      to {
+        opacity: 1;
+        transform: none;
+      }
+    }
+
+    .anim-slide {
+      animation: slideIn .2s ease-out;
+    }
+
+    .anim-fade {
+      animation: fadeIn .15s ease-out;
+    }
+
+    .anim-pop {
+      animation: popIn .18s ease-out;
+    }
   </style>
 </head>
+
 <body class="bg-slate-100 text-slate-900 antialiased">
   <div id="root"></div>
   <noscript>This app requires JavaScript.</noscript>
 
-<script type="text/babel" data-presets="react">
-const { useState, useEffect, useMemo, useReducer, useRef, useCallback } = React;
+  <script type="text/babel" data-presets="react">
+    const { useState, useEffect, useMemo, useReducer, useRef, useCallback } = React;
 
-/* ============================================================
-   Constants
-   ============================================================ */
-const STORAGE_KEY = 'vbst.match.v1';
-const REQUIRED_ACTIVE = 6;
-const POSITIONS = ['OH', 'MB', 'S', 'OPP', 'L', 'DS'];
+    /* ============================================================
+       Google OAuth Configuration
+       ============================================================ */
+    const GOOGLE_OAUTH_CONFIG = {
+      // Replace with your Google Cloud OAuth 2.0 Web Client ID:
+      // Google Cloud Console -> APIs & Services -> Credentials -> OAuth 2.0 Client IDs
+      // Add your site origins (e.g. http://localhost:8000 and https://ericreinke.com)
+      // under "Authorized JavaScript origins".
+      clientId: '125510728828-cd31q2lolmij04hdndj3gti994s42nrs.apps.googleusercontent.com',
 
-// tone: neu = in-play (grey), pos = point won (green), err = point lost (red), flt = referee fault (amber)
-const ACTION_COLUMNS = [
-  { key: 'in_play', label: 'In Play', endsRally: null, header: 'text-slate-600 border-slate-300 bg-slate-100/80',
-    actions: [
-      { type: 'PASS_1', label: '1-pass', tone: 'neu' },
-      { type: 'PASS_2', label: '2-pass', tone: 'neu' },
-      { type: 'PASS_3', label: '3-pass', tone: 'neu' },
-      { type: 'ATTACK_IN', label: 'Hit', tone: 'neu' },
-    ] },
-  { key: 'point_won', label: 'Point Won', endsRally: 'us', header: 'text-emerald-700 border-emerald-300 bg-emerald-50/80',
-    actions: [
-      { type: 'ACE', label: 'Ace', tone: 'pos' },
-      { type: 'ATTACK_KILL', label: 'Kill', tone: 'pos' },
-      { type: 'TIP_KILL', label: 'Tip', tone: 'pos' },
-      { type: 'DUMP_KILL', label: 'Dump', tone: 'pos' },
-      { type: 'BLOCK_SOLO', label: 'Block', tone: 'pos' },
-      { type: 'DOWNBALL_KILL', label: 'Downball', tone: 'pos' },
-    ] },
-  { key: 'point_lost', label: 'Point Lost', endsRally: 'opp', header: 'text-rose-700 border-rose-300 bg-rose-50/80',
-    actions: [
-      { type: 'PASS_0', label: '0-pass', tone: 'err' },
-      { type: 'SERVE_OUT', label: 'Service Error', tone: 'err' },
-      { type: 'ATTACK_ERROR', label: 'Hitting Error', tone: 'err' },
-      { type: 'SET_ERROR', label: 'Setting Error', tone: 'err' },
-    ] },
-  { key: 'faults', label: 'Faults', endsRally: 'opp', header: 'text-amber-800 border-amber-300 bg-amber-50/80',
-    actions: [
-      { type: 'FAULT_NET', label: 'Net Touch', tone: 'flt' },
-      { type: 'FAULT_UNDER', label: 'Under', tone: 'flt' },
-      { type: 'FAULT_FOOT', label: 'Foot Fault', tone: 'flt' },
-      { type: 'FAULT_BACKROW', label: 'Backrow Attack', tone: 'flt' },
-      { type: 'FAULT_LIFT', label: 'Lift', tone: 'flt' },
-      { type: 'FAULT_REACH', label: 'Reach Over', tone: 'flt' },
-    ] },
-];
-
-const OPPONENT_ACTIONS = [
-  { type: 'OPP_EARNED', outcome: 'opp_earned', label: 'Opponent Earned', tone: 'err', winner: 'opp' },
-  { type: 'OPP_ERROR', outcome: 'opp_error', label: 'Opponent Error', tone: 'pos', winner: 'us' },
-];
-const OUTCOME_LABELS = { opp_earned: 'Opponent Earned', opp_error: 'Opponent Error' };
-
-const EXTRA_ACTIONS = [
-  { type: 'BLOCK_ASSIST', label: 'Block Assist', tone: 'pos', section: 'point_won' },
-  { type: 'SERVE_IN', label: 'Serve In', tone: 'neu', section: 'legacy' },
-  { type: 'SET_CLEAN', label: 'Clean Set', tone: 'neu', section: 'legacy' },
-  { type: 'DIG', label: 'Dig', tone: 'neu', section: 'legacy' },
-];
-
-const ACTION_INFO = {};
-ACTION_COLUMNS.forEach(col => col.actions.forEach(a => { ACTION_INFO[a.type] = { ...a, section: col.key }; }));
-EXTRA_ACTIONS.forEach(a => { if (!ACTION_INFO[a.type]) ACTION_INFO[a.type] = a; });
-const ACTION_TYPES = Object.keys(ACTION_INFO);
-const KILL_ACTIONS = new Set(['ATTACK_KILL', 'TIP_KILL', 'DUMP_KILL', 'DOWNBALL_KILL']);
-const FAULT_ACTIONS = new Set(['FAULT_NET', 'FAULT_UNDER', 'FAULT_FOOT', 'FAULT_BACKROW', 'FAULT_LIFT', 'FAULT_REACH']);
-const ERROR_ACTIONS = new Set(['SERVE_OUT', 'PASS_0', 'SET_ERROR', 'ATTACK_ERROR', ...FAULT_ACTIONS]);
-
-const TONE_BTN = {
-  neu: 'border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200 hover:border-slate-400',
-  pos: 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 hover:border-emerald-400',
-  err: 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100 hover:border-rose-400',
-  flt: 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 hover:border-amber-400',
-};
-const TONE_DOT = { neu: 'bg-slate-400', pos: 'bg-emerald-400', err: 'bg-rose-400', flt: 'bg-amber-400' };
-
-/* ============================================================
-   State helpers
-   ============================================================ */
-let uidCounter = 0;
-const uid = () => Date.now().toString(36) + (uidCounter++).toString(36) + Math.random().toString(36).slice(2, 7);
-const makePlayer = (o = {}) => ({ id: uid(), name: '', position: '', active: true, ...o });
-const DEFAULT_TEAM_NAMES = { us: 'Our Team', opp: 'Opponent' };
-
-function defaultState() {
-  return {
-    teamNames: { ...DEFAULT_TEAM_NAMES },
-    players: Array.from({ length: 6 }, () => makePlayer()),
-    rallies: [],          // [{ id, winner: 'us'|'opp', actions: [...], committedAt }]
-    currentRally: [],     // [{ playerId, actionType, timestamp }]
-    video: { url: '', open: false },
-  };
-}
-
-const isValidAction = a => a && typeof a.playerId === 'string' && ACTION_INFO[a.actionType];
-
-function loadState() {
-  const d = defaultState();
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return d;
-    const s = JSON.parse(raw);
-    return {
-      teamNames: { ...d.teamNames, ...(s.teamNames || {}) },
-      players: Array.isArray(s.players)
-        ? s.players.filter(p => p && p.id).map(p => ({
-            id: String(p.id), name: String(p.name ?? ''), position: String(p.position ?? ''), active: !!p.active,
-          }))
-        : d.players,
-      rallies: Array.isArray(s.rallies)
-        ? s.rallies
-            .filter(r => r && Array.isArray(r.actions) && (r.winner === 'us' || r.winner === 'opp'))
-            .map(r => ({ id: r.id || uid(), winner: r.winner, outcome: r.outcome || null, committedAt: r.committedAt || 0, actions: r.actions.filter(isValidAction) }))
-        : [],
-      currentRally: Array.isArray(s.currentRally) ? s.currentRally.filter(isValidAction) : [],
-      video: { ...d.video, ...(s.video || {}) },
+      // IMPORTANT: Never put your Google OAuth Client Secret in client-side HTML/JS.
+      // Browser-based Google Identity Services (GIS) only requires clientId.
+      // Keep client_secret strictly on a backend server when you later add cloud game saving.
+      scopes: 'openid email profile',
     };
-  } catch (e) {
-    console.warn('Could not load saved match, starting fresh.', e);
-    return d;
-  }
-}
 
-function lineupStatus(players) {
-  const active = players.filter(p => p.active);
-  const named = active.filter(p => p.name.trim());
-  const unnamed = active.length - named.length;
-  return {
-    lineup: named,
-    namedCount: named.length,
-    unnamed,
-    valid: active.length === REQUIRED_ACTIVE && unnamed === 0,
-  };
-}
+    const isGoogleOAuthConfigured = () =>
+      Boolean(GOOGLE_OAUTH_CONFIG.clientId) &&
+      !GOOGLE_OAUTH_CONFIG.clientId.startsWith('YOUR_GOOGLE_CLIENT_ID');
 
-function playerIdsWithHistory(state) {
-  const ids = new Set();
-  state.rallies.forEach(r => r.actions.forEach(a => ids.add(a.playerId)));
-  state.currentRally.forEach(a => ids.add(a.playerId));
-  return ids;
-}
+    /* ============================================================
+       Constants
+       ============================================================ */
+    const STORAGE_KEY = 'vbst.match.v1';
+    const AUTH_STORAGE_KEY = 'vbst.auth.v1';
+    const GUEST_SESSION_KEY = 'vbst.guest.v1';
+    const REQUIRED_ACTIVE = 6;
+    const POSITIONS = ['OH', 'MB', 'S', 'OPP', 'L', 'DS'];
 
-function reducer(state, action) {
-  switch (action.type) {
-    case 'ADD_ACTION':
-      if (!lineupStatus(state.players).valid) return state;
-      return { ...state, currentRally: [...state.currentRally, { playerId: action.playerId, actionType: action.actionType, timestamp: Date.now() }] };
-    case 'ADD_AND_END_RALLY': {
-      if (!lineupStatus(state.players).valid) return state;
-      const now = Date.now();
-      const added = Array.isArray(action.items)
-        ? action.items.map(it => ({ playerId: it.playerId, actionType: it.actionType, timestamp: now }))
-        : [{ playerId: action.playerId, actionType: action.actionType, timestamp: now }];
-      const nextActions = [...state.currentRally, ...added];
+    // tone: neu = in-play (grey), pos = point won (green), err = point lost (red), flt = referee fault (amber)
+    const ACTION_COLUMNS = [
+      {
+        key: 'in_play', label: 'In Play', endsRally: null, header: 'text-slate-600 border-slate-300 bg-slate-100/80',
+        actions: [
+          { type: 'PASS_1', label: '1-pass', tone: 'neu' },
+          { type: 'PASS_2', label: '2-pass', tone: 'neu' },
+          { type: 'PASS_3', label: '3-pass', tone: 'neu' },
+          { type: 'ATTACK_IN', label: 'Hit', tone: 'neu' },
+        ]
+      },
+      {
+        key: 'point_won', label: 'Point Won', endsRally: 'us', header: 'text-emerald-700 border-emerald-300 bg-emerald-50/80',
+        actions: [
+          { type: 'ACE', label: 'Ace', tone: 'pos' },
+          { type: 'ATTACK_KILL', label: 'Kill', tone: 'pos' },
+          { type: 'TIP_KILL', label: 'Tip', tone: 'pos' },
+          { type: 'DUMP_KILL', label: 'Dump', tone: 'pos' },
+          { type: 'BLOCK_SOLO', label: 'Block', tone: 'pos' },
+          { type: 'DOWNBALL_KILL', label: 'Downball', tone: 'pos' },
+        ]
+      },
+      {
+        key: 'point_lost', label: 'Point Lost', endsRally: 'opp', header: 'text-rose-700 border-rose-300 bg-rose-50/80',
+        actions: [
+          { type: 'PASS_0', label: '0-pass', tone: 'err' },
+          { type: 'SERVE_OUT', label: 'Service Error', tone: 'err' },
+          { type: 'ATTACK_ERROR', label: 'Hitting Error', tone: 'err' },
+          { type: 'SET_ERROR', label: 'Setting Error', tone: 'err' },
+        ]
+      },
+      {
+        key: 'faults', label: 'Faults', endsRally: 'opp', header: 'text-amber-800 border-amber-300 bg-amber-50/80',
+        actions: [
+          { type: 'FAULT_NET', label: 'Net Touch', tone: 'flt' },
+          { type: 'FAULT_UNDER', label: 'Under', tone: 'flt' },
+          { type: 'FAULT_FOOT', label: 'Foot Fault', tone: 'flt' },
+          { type: 'FAULT_BACKROW', label: 'Backrow Attack', tone: 'flt' },
+          { type: 'FAULT_LIFT', label: 'Lift', tone: 'flt' },
+          { type: 'FAULT_REACH', label: 'Reach Over', tone: 'flt' },
+        ]
+      },
+    ];
+
+    const OPPONENT_ACTIONS = [
+      { type: 'OPP_EARNED', outcome: 'opp_earned', label: 'Opponent Earned', tone: 'err', winner: 'opp' },
+      { type: 'OPP_ERROR', outcome: 'opp_error', label: 'Opponent Error', tone: 'pos', winner: 'us' },
+    ];
+    const OUTCOME_LABELS = { opp_earned: 'Opponent Earned', opp_error: 'Opponent Error' };
+
+    const EXTRA_ACTIONS = [
+      { type: 'BLOCK_ASSIST', label: 'Block Assist', tone: 'pos', section: 'point_won' },
+      { type: 'SERVE_IN', label: 'Serve In', tone: 'neu', section: 'legacy' },
+      { type: 'SET_CLEAN', label: 'Clean Set', tone: 'neu', section: 'legacy' },
+      { type: 'DIG', label: 'Dig', tone: 'neu', section: 'legacy' },
+    ];
+
+    const ACTION_INFO = {};
+    ACTION_COLUMNS.forEach(col => col.actions.forEach(a => { ACTION_INFO[a.type] = { ...a, section: col.key }; }));
+    EXTRA_ACTIONS.forEach(a => { if (!ACTION_INFO[a.type]) ACTION_INFO[a.type] = a; });
+    const ACTION_TYPES = Object.keys(ACTION_INFO);
+    const KILL_ACTIONS = new Set(['ATTACK_KILL', 'TIP_KILL', 'DUMP_KILL', 'DOWNBALL_KILL']);
+    const FAULT_ACTIONS = new Set(['FAULT_NET', 'FAULT_UNDER', 'FAULT_FOOT', 'FAULT_BACKROW', 'FAULT_LIFT', 'FAULT_REACH']);
+    const ERROR_ACTIONS = new Set(['SERVE_OUT', 'PASS_0', 'SET_ERROR', 'ATTACK_ERROR', ...FAULT_ACTIONS]);
+
+    const TONE_BTN = {
+      neu: 'border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200 hover:border-slate-400',
+      pos: 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 hover:border-emerald-400',
+      err: 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100 hover:border-rose-400',
+      flt: 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 hover:border-amber-400',
+    };
+    const TONE_DOT = { neu: 'bg-slate-400', pos: 'bg-emerald-400', err: 'bg-rose-400', flt: 'bg-amber-400' };
+
+    /* ============================================================
+       State helpers
+       ============================================================ */
+    let uidCounter = 0;
+    const uid = () => Date.now().toString(36) + (uidCounter++).toString(36) + Math.random().toString(36).slice(2, 7);
+    const makePlayer = (o = {}) => ({ id: uid(), name: '', position: '', active: true, ...o });
+    const DEFAULT_TEAM_NAMES = { us: 'Our Team', opp: 'Opponent' };
+
+    function defaultState() {
       return {
-        ...state,
-        rallies: [...state.rallies, { id: uid(), winner: action.winner, outcome: null, actions: nextActions, committedAt: now }],
-        currentRally: [],
+        teamNames: { ...DEFAULT_TEAM_NAMES },
+        players: Array.from({ length: 6 }, () => makePlayer()),
+        rallies: [],          // [{ id, winner: 'us'|'opp', actions: [...], committedAt }]
+        currentRally: [],     // [{ playerId, actionType, timestamp }]
+        video: { url: '', open: false },
       };
     }
-    case 'UNDO_ACTION':
-      return { ...state, currentRally: state.currentRally.slice(0, -1) };
-    case 'CLEAR_RALLY':
-      return { ...state, currentRally: [] };
-    case 'END_RALLY':
-      if (!lineupStatus(state.players).valid) return state;
+
+    const isValidAction = a => a && typeof a.playerId === 'string' && ACTION_INFO[a.actionType];
+
+    function loadState() {
+      const d = defaultState();
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return d;
+        const s = JSON.parse(raw);
+        return {
+          teamNames: { ...d.teamNames, ...(s.teamNames || {}) },
+          players: Array.isArray(s.players)
+            ? s.players.filter(p => p && p.id).map(p => ({
+              id: String(p.id), name: String(p.name ?? ''), position: String(p.position ?? ''), active: !!p.active,
+            }))
+            : d.players,
+          rallies: Array.isArray(s.rallies)
+            ? s.rallies
+              .filter(r => r && Array.isArray(r.actions) && (r.winner === 'us' || r.winner === 'opp'))
+              .map(r => ({ id: r.id || uid(), winner: r.winner, outcome: r.outcome || null, committedAt: r.committedAt || 0, actions: r.actions.filter(isValidAction) }))
+            : [],
+          currentRally: Array.isArray(s.currentRally) ? s.currentRally.filter(isValidAction) : [],
+          video: { ...d.video, ...(s.video || {}) },
+        };
+      } catch (e) {
+        console.warn('Could not load saved match, starting fresh.', e);
+        return d;
+      }
+    }
+
+    function lineupStatus(players) {
+      const active = players.filter(p => p.active);
+      const named = active.filter(p => p.name.trim());
+      const unnamed = active.length - named.length;
       return {
-        ...state,
-        rallies: [...state.rallies, { id: uid(), winner: action.winner, outcome: action.outcome || null, actions: state.currentRally, committedAt: Date.now() }],
-        currentRally: [],
+        lineup: named,
+        namedCount: named.length,
+        unnamed,
+        valid: active.length === REQUIRED_ACTIVE && unnamed === 0,
       };
-    case 'UNDO_RALLY':
-      return { ...state, rallies: state.rallies.slice(0, -1) };
-    case 'ADD_PLAYER':
-      return { ...state, players: [...state.players, makePlayer({ active: false })] };
-    case 'UPDATE_PLAYER':
-      return { ...state, players: state.players.map(p => (p.id === action.id ? { ...p, ...action.patch } : p)) };
-    case 'REMOVE_PLAYER':
-      if (playerIdsWithHistory(state).has(action.id)) return state;
-      return { ...state, players: state.players.filter(p => p.id !== action.id) };
-    case 'SET_TEAM_NAME':
-      return { ...state, teamNames: { ...state.teamNames, [action.side]: action.name } };
-    case 'SET_VIDEO':
-      return { ...state, video: { ...state.video, ...action.patch } };
-    case 'RESET': {
-      const fresh = defaultState();
-      if (action.clearRoster) return fresh;
-      return { ...fresh, players: state.players, teamNames: { ...fresh.teamNames, us: state.teamNames.us } };
     }
-    default:
-      return state;
-  }
-}
 
-/* ============================================================
-   Stats
-   ============================================================ */
-const emptyLine = () => {
-  const l = { AST: 0 };
-  ACTION_TYPES.forEach(t => { l[t] = 0; });
-  return l;
-};
-const COUNT_KEYS = ['AST', ...ACTION_TYPES];
+    function playerIdsWithHistory(state) {
+      const ids = new Set();
+      state.rallies.forEach(r => r.actions.forEach(a => ids.add(a.playerId)));
+      state.currentRally.forEach(a => ids.add(a.playerId));
+      return ids;
+    }
 
-// Pure function of committed rallies only -> stats never change on mid-rally clicks.
-function computeStats(rallies) {
-  const lines = {};
-  const get = id => (lines[id] || (lines[id] = emptyLine()));
-  rallies.forEach(r => {
-    r.actions.forEach((a, i) => {
-      get(a.playerId)[a.actionType] += 1;
-      if (KILL_ACTIONS.has(a.actionType) && i > 0) {
-        const prev = r.actions[i - 1];
-        if (prev.playerId !== a.playerId && !ERROR_ACTIONS.has(prev.actionType)) get(prev.playerId).AST += 1;
-      }
-    });
-  });
-  return lines;
-}
-
-function derive(c) {
-  const K = c.ATTACK_KILL + c.TIP_KILL + c.DUMP_KILL + c.DOWNBALL_KILL;
-  const E = c.ATTACK_ERROR;
-  const TA = K + c.ATTACK_IN + E;
-  const BLK = c.BLOCK_SOLO + 0.5 * c.BLOCK_ASSIST;
-  const REC = c.PASS_0 + c.PASS_1 + c.PASS_2 + c.PASS_3;
-  const FLT = c.FAULT_NET + c.FAULT_UNDER + c.FAULT_FOOT + c.FAULT_BACKROW + c.FAULT_LIFT + c.FAULT_REACH;
-  return {
-    K, HIT: TA ? (K - E) / TA : null, AST: c.AST, SA: c.ACE, BLK, TP: K + c.ACE + BLK,
-    PAVG: REC ? (c.PASS_1 + 2 * c.PASS_2 + 3 * c.PASS_3) / REC : null, REC,
-    E, TA,
-    BS: c.BLOCK_SOLO, BA: c.BLOCK_ASSIST,
-    SE: c.SERVE_OUT, SETE: c.SET_ERROR, FLT,
-  };
-}
-
-const fmtInt = v => (Number.isInteger(v) ? String(v) : v.toFixed(1));
-const fmtHit = v => (v == null ? '-' : v.toFixed(3).replace(/^(-?)0\./, '$1.'));
-const fmtAvg = v => (v == null ? '-' : v.toFixed(2));
-
-const COLUMNS = [
-  { key: 'K', label: 'K', title: 'Kills (Kill + Tip + Dump + Downball)', group: 'Box Score', fmt: fmtInt },
-  { key: 'HIT', label: 'HIT%', title: 'Hitting % = (K - E) / TA', group: 'Box Score', fmt: fmtHit },
-  { key: 'AST', label: 'AST', title: 'Assists (auto-credited touch before a kill)', group: 'Box Score', fmt: fmtInt },
-  { key: 'SA', label: 'SA', title: 'Service Aces', group: 'Box Score', fmt: fmtInt },
-  { key: 'BLK', label: 'BLK', title: 'Total Blocks = Solo + 0.5 x Assist', group: 'Box Score', fmt: fmtInt },
-  { key: 'TP', label: 'TP', title: 'Total Points = K + SA + BLK', group: 'Box Score', fmt: fmtInt },
-  { key: 'PAVG', label: 'Pass Avg', title: '(0xP0 + 1xP1 + 2xP2 + 3xP3) / Total Passes', group: 'Passing', fmt: fmtAvg },
-  { key: 'REC', label: 'REC', title: 'Total Passes', group: 'Passing', fmt: fmtInt },
-  { key: 'E', label: 'E', title: 'Hitting Errors', group: 'Attacking', fmt: fmtInt },
-  { key: 'TA', label: 'TA', title: 'Total Attack Attempts (K + Hit + E)', group: 'Attacking', fmt: fmtInt },
-  { key: 'BS', label: 'BS', title: 'Block Solos', group: 'Blocking', fmt: fmtInt },
-  { key: 'BA', label: 'BA', title: 'Block Assists', group: 'Blocking', fmt: fmtInt },
-  { key: 'SE', label: 'SE', title: 'Service Errors', group: 'Errors & Faults', fmt: fmtInt },
-  { key: 'SETE', label: 'Set Err', title: 'Setting Errors', group: 'Errors & Faults', fmt: fmtInt },
-  { key: 'FLT', label: 'Faults', title: 'Referee Faults (Net, Under, Foot, Backrow, Lift, Reach)', group: 'Errors & Faults', fmt: fmtInt },
-];
-
-const COLUMN_GROUPS = COLUMNS.reduce((acc, c) => {
-  const last = acc[acc.length - 1];
-  if (last && last.name === c.group) last.span += 1; else acc.push({ name: c.group, span: 1 });
-  return acc;
-}, []);
-
-const formatCells = d => COLUMNS.map(c => c.fmt(d[c.key]));
-const playerLabel = (p, i) => {
-  const name = p.name.trim() || `Player ${i + 1}`;
-  return p.position.trim() ? `${name} (${p.position.trim()})` : name;
-};
-
-function buildTable(players, lines) {
-  const rows = [];
-  const seen = new Set();
-  players.forEach((p, i) => {
-    seen.add(p.id);
-    const line = lines[p.id];
-    if (!p.name.trim() && !line) return;
-    rows.push({ id: p.id, active: p.active, label: playerLabel(p, i), cells: formatCells(derive(line || emptyLine())) });
-  });
-  Object.keys(lines).forEach(id => {
-    if (!seen.has(id)) rows.push({ id, active: false, label: 'Removed player', cells: formatCells(derive(lines[id])) });
-  });
-  const total = emptyLine();
-  Object.values(lines).forEach(l => COUNT_KEYS.forEach(k => { total[k] += l[k]; }));
-  return { rows, totals: { label: 'Team Totals', cells: formatCells(derive(total)) } };
-}
-
-/* ============================================================
-   Utilities
-   ============================================================ */
-function parseTimeParam(t) {
-  if (!t) return 0;
-  if (/^\d+$/.test(t)) return parseInt(t, 10);
-  const m = t.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
-  return m ? (parseInt(m[1] || 0, 10) * 3600 + parseInt(m[2] || 0, 10) * 60 + parseInt(m[3] || 0, 10)) : 0;
-}
-
-function parseYouTube(input) {
-  if (!input || !input.trim()) return null;
-  let s = input.trim();
-  if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
-  try {
-    const u = new URL(s);
-    const host = u.hostname.replace(/^(www\.|m\.|music\.)/, '');
-    let id = null;
-    if (host === 'youtu.be') id = u.pathname.slice(1).split('/')[0];
-    else if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
-      if (u.pathname === '/watch') id = u.searchParams.get('v');
-      else {
-        const m = u.pathname.match(/^\/(embed|shorts|live|v)\/([^/?#]+)/);
-        if (m) id = m[2];
+    function reducer(state, action) {
+      switch (action.type) {
+        case 'ADD_ACTION':
+          if (!lineupStatus(state.players).valid) return state;
+          return { ...state, currentRally: [...state.currentRally, { playerId: action.playerId, actionType: action.actionType, timestamp: Date.now() }] };
+        case 'ADD_AND_END_RALLY': {
+          if (!lineupStatus(state.players).valid) return state;
+          const now = Date.now();
+          const added = Array.isArray(action.items)
+            ? action.items.map(it => ({ playerId: it.playerId, actionType: it.actionType, timestamp: now }))
+            : [{ playerId: action.playerId, actionType: action.actionType, timestamp: now }];
+          const nextActions = [...state.currentRally, ...added];
+          return {
+            ...state,
+            rallies: [...state.rallies, { id: uid(), winner: action.winner, outcome: null, actions: nextActions, committedAt: now }],
+            currentRally: [],
+          };
+        }
+        case 'UNDO_ACTION':
+          return { ...state, currentRally: state.currentRally.slice(0, -1) };
+        case 'CLEAR_RALLY':
+          return { ...state, currentRally: [] };
+        case 'END_RALLY':
+          if (!lineupStatus(state.players).valid) return state;
+          return {
+            ...state,
+            rallies: [...state.rallies, { id: uid(), winner: action.winner, outcome: action.outcome || null, actions: state.currentRally, committedAt: Date.now() }],
+            currentRally: [],
+          };
+        case 'UNDO_RALLY':
+          return { ...state, rallies: state.rallies.slice(0, -1) };
+        case 'ADD_PLAYER':
+          return { ...state, players: [...state.players, makePlayer({ active: false })] };
+        case 'UPDATE_PLAYER':
+          return { ...state, players: state.players.map(p => (p.id === action.id ? { ...p, ...action.patch } : p)) };
+        case 'REMOVE_PLAYER':
+          if (playerIdsWithHistory(state).has(action.id)) return state;
+          return { ...state, players: state.players.filter(p => p.id !== action.id) };
+        case 'SET_TEAM_NAME':
+          return { ...state, teamNames: { ...state.teamNames, [action.side]: action.name } };
+        case 'SET_VIDEO':
+          return { ...state, video: { ...state.video, ...action.patch } };
+        case 'RESET': {
+          const fresh = defaultState();
+          if (action.clearRoster) return fresh;
+          return { ...fresh, players: state.players, teamNames: { ...fresh.teamNames, us: state.teamNames.us } };
+        }
+        default:
+          return state;
       }
     }
-    if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
-    return { id, start: parseTimeParam(u.searchParams.get('t') || u.searchParams.get('start')) };
-  } catch {
-    return null;
-  }
-}
 
-function downloadBlob(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
+    /* ============================================================
+       Stats
+       ============================================================ */
+    const emptyLine = () => {
+      const l = { AST: 0 };
+      ACTION_TYPES.forEach(t => { l[t] = 0; });
+      return l;
+    };
+    const COUNT_KEYS = ['AST', ...ACTION_TYPES];
 
-const slug = s => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'team';
-function fileBase(teamNames) {
-  const d = new Date();
-  const pad = n => String(n).padStart(2, '0');
-  const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
-  return `${slug(teamNames.us)}-vs-${slug(teamNames.opp)}_${stamp}`;
-}
+    // Pure function of committed rallies only -> stats never change on mid-rally clicks.
+    function computeStats(rallies) {
+      const lines = {};
+      const get = id => (lines[id] || (lines[id] = emptyLine()));
+      rallies.forEach(r => {
+        r.actions.forEach((a, i) => {
+          get(a.playerId)[a.actionType] += 1;
+          if (KILL_ACTIONS.has(a.actionType) && i > 0) {
+            const prev = r.actions[i - 1];
+            if (prev.playerId !== a.playerId && !ERROR_ACTIONS.has(prev.actionType)) get(prev.playerId).AST += 1;
+          }
+        });
+      });
+      return lines;
+    }
 
-function useElementHeight(ref) {
-  const [h, setH] = useState(0);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => setH(el.getBoundingClientRect().height));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-  return h;
-}
+    function derive(c) {
+      const K = c.ATTACK_KILL + c.TIP_KILL + c.DUMP_KILL + c.DOWNBALL_KILL;
+      const E = c.ATTACK_ERROR;
+      const TA = K + c.ATTACK_IN + E;
+      const BLK = c.BLOCK_SOLO + 0.5 * c.BLOCK_ASSIST;
+      const REC = c.PASS_0 + c.PASS_1 + c.PASS_2 + c.PASS_3;
+      const FLT = c.FAULT_NET + c.FAULT_UNDER + c.FAULT_FOOT + c.FAULT_BACKROW + c.FAULT_LIFT + c.FAULT_REACH;
+      return {
+        K, HIT: TA ? (K - E) / TA : null, AST: c.AST, SA: c.ACE, BLK, TP: K + c.ACE + BLK,
+        PAVG: REC ? (c.PASS_1 + 2 * c.PASS_2 + 3 * c.PASS_3) / REC : null, REC,
+        E, TA,
+        BS: c.BLOCK_SOLO, BA: c.BLOCK_ASSIST,
+        SE: c.SERVE_OUT, SETE: c.SET_ERROR, FLT,
+      };
+    }
 
-function useToast() {
-  const [toast, setToast] = useState(null);
-  const timer = useRef();
-  const show = useCallback((msg, tone = 'info') => {
-    clearTimeout(timer.current);
-    setToast({ msg, tone, id: Date.now() });
-    timer.current = setTimeout(() => setToast(null), 2600);
-  }, []);
-  return [toast, show];
-}
+    const fmtInt = v => (Number.isInteger(v) ? String(v) : v.toFixed(1));
+    const fmtHit = v => (v == null ? '-' : v.toFixed(3).replace(/^(-?)0\./, '$1.'));
+    const fmtAvg = v => (v == null ? '-' : v.toFixed(2));
 
-/* ============================================================
-   Components
-   ============================================================ */
-function VideoPanel({ video, onChange }) {
-  const [draft, setDraft] = useState(video.url);
-  const [error, setError] = useState('');
-  const parsed = useMemo(() => parseYouTube(video.url), [video.url]);
+    const COLUMNS = [
+      { key: 'K', label: 'K', title: 'Kills (Kill + Tip + Dump + Downball)', group: 'Box Score', fmt: fmtInt },
+      { key: 'HIT', label: 'HIT%', title: 'Hitting % = (K - E) / TA', group: 'Box Score', fmt: fmtHit },
+      { key: 'AST', label: 'AST', title: 'Assists (auto-credited touch before a kill)', group: 'Box Score', fmt: fmtInt },
+      { key: 'SA', label: 'SA', title: 'Service Aces', group: 'Box Score', fmt: fmtInt },
+      { key: 'BLK', label: 'BLK', title: 'Total Blocks = Solo + 0.5 x Assist', group: 'Box Score', fmt: fmtInt },
+      { key: 'TP', label: 'TP', title: 'Total Points = K + SA + BLK', group: 'Box Score', fmt: fmtInt },
+      { key: 'PAVG', label: 'Pass Avg', title: '(0xP0 + 1xP1 + 2xP2 + 3xP3) / Total Passes', group: 'Passing', fmt: fmtAvg },
+      { key: 'REC', label: 'REC', title: 'Total Passes', group: 'Passing', fmt: fmtInt },
+      { key: 'E', label: 'E', title: 'Hitting Errors', group: 'Attacking', fmt: fmtInt },
+      { key: 'TA', label: 'TA', title: 'Total Attack Attempts (K + Hit + E)', group: 'Attacking', fmt: fmtInt },
+      { key: 'BS', label: 'BS', title: 'Block Solos', group: 'Blocking', fmt: fmtInt },
+      { key: 'BA', label: 'BA', title: 'Block Assists', group: 'Blocking', fmt: fmtInt },
+      { key: 'SE', label: 'SE', title: 'Service Errors', group: 'Errors & Faults', fmt: fmtInt },
+      { key: 'SETE', label: 'Set Err', title: 'Setting Errors', group: 'Errors & Faults', fmt: fmtInt },
+      { key: 'FLT', label: 'Faults', title: 'Referee Faults (Net, Under, Foot, Backrow, Lift, Reach)', group: 'Errors & Faults', fmt: fmtInt },
+    ];
 
-  const submit = e => {
-    e.preventDefault();
-    if (!draft.trim()) { setError(''); onChange({ url: '' }); return; }
-    if (!parseYouTube(draft)) { setError('Not a recognized YouTube link. Use youtube.com/watch?v=… or youtu.be/…'); return; }
-    setError('');
-    onChange({ url: draft.trim() });
-  };
+    const COLUMN_GROUPS = COLUMNS.reduce((acc, c) => {
+      const last = acc[acc.length - 1];
+      if (last && last.name === c.group) last.span += 1; else acc.push({ name: c.group, span: 1 });
+      return acc;
+    }, []);
 
-  return (
-    <div className="bg-black text-slate-200">
-      <div className="mx-auto flex h-9 max-w-[1600px] items-center px-3">
-        <button
-          type="button"
-          onClick={() => onChange({ open: !video.open })}
-          aria-expanded={video.open}
-          className="flex items-center gap-2 rounded px-2 py-1 text-xs font-semibold uppercase tracking-wider text-slate-300 hover:bg-white/10 hover:text-white"
-        >
-          <span className={`inline-block transition-transform ${video.open ? 'rotate-90' : ''}`}>▶</span>
-          Game Film
-          <span className="font-normal normal-case tracking-normal text-slate-500">
-            {parsed ? (video.open ? '(click to collapse)' : '(video loaded, click to expand)') : '(optional YouTube embed)'}
-          </span>
-        </button>
-      </div>
+    const formatCells = d => COLUMNS.map(c => c.fmt(d[c.key]));
+    const playerLabel = (p, i) => {
+      const name = p.name.trim() || `Player ${i + 1}`;
+      return p.position.trim() ? `${name} (${p.position.trim()})` : name;
+    };
 
-      {/* Kept mounted while collapsed so playback position is preserved. */}
-      <div className={video.open ? 'pb-3' : 'hidden'}>
-        <form onSubmit={submit} className="mx-auto flex max-w-[1600px] flex-wrap gap-2 px-3 pb-2">
-          <input
-            value={draft}
-            onChange={e => setDraft(e.target.value)}
-            placeholder="Paste a YouTube link: https://www.youtube.com/watch?v=… or https://youtu.be/…"
-            className="min-w-[16rem] flex-1 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
-          />
-          <button type="submit" className="rounded-md bg-sky-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-sky-500">Load</button>
-          {video.url && (
-            <button type="button" onClick={() => { setDraft(''); setError(''); onChange({ url: '' }); }}
-              className="rounded-md border border-slate-700 px-3 py-1.5 text-sm text-slate-300 hover:bg-white/10">Remove</button>
-          )}
-        </form>
-        {error && <p className="mx-auto max-w-[1600px] px-3 pb-2 text-sm text-rose-400">{error}</p>}
-        {parsed ? (
-          <div className="mx-auto px-3" style={{ width: 'min(100%, calc(36vh * 16 / 9))' }}>
-            <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-slate-900">
-              <iframe
-                key={parsed.id + ':' + parsed.start}
-                className="absolute inset-0 h-full w-full"
-                src={`https://www.youtube-nocookie.com/embed/${parsed.id}?rel=0&playsinline=1${parsed.start ? `&start=${parsed.start}` : ''}`}
-                title="Game film"
-                frameBorder="0"
-                referrerPolicy="strict-origin-when-cross-origin"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-                allowFullScreen
+    function buildTable(players, lines) {
+      const rows = [];
+      const seen = new Set();
+      players.forEach((p, i) => {
+        seen.add(p.id);
+        const line = lines[p.id];
+        if (!p.name.trim() && !line) return;
+        rows.push({ id: p.id, active: p.active, label: playerLabel(p, i), cells: formatCells(derive(line || emptyLine())) });
+      });
+      Object.keys(lines).forEach(id => {
+        if (!seen.has(id)) rows.push({ id, active: false, label: 'Removed player', cells: formatCells(derive(lines[id])) });
+      });
+      const total = emptyLine();
+      Object.values(lines).forEach(l => COUNT_KEYS.forEach(k => { total[k] += l[k]; }));
+      return { rows, totals: { label: 'Team Totals', cells: formatCells(derive(total)) } };
+    }
+
+    /* ============================================================
+       Utilities
+       ============================================================ */
+    function parseTimeParam(t) {
+      if (!t) return 0;
+      if (/^\d+$/.test(t)) return parseInt(t, 10);
+      const m = t.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
+      return m ? (parseInt(m[1] || 0, 10) * 3600 + parseInt(m[2] || 0, 10) * 60 + parseInt(m[3] || 0, 10)) : 0;
+    }
+
+    function parseYouTube(input) {
+      if (!input || !input.trim()) return null;
+      let s = input.trim();
+      if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
+      try {
+        const u = new URL(s);
+        const host = u.hostname.replace(/^(www\.|m\.|music\.)/, '');
+        let id = null;
+        if (host === 'youtu.be') id = u.pathname.slice(1).split('/')[0];
+        else if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+          if (u.pathname === '/watch') id = u.searchParams.get('v');
+          else {
+            const m = u.pathname.match(/^\/(embed|shorts|live|v)\/([^/?#]+)/);
+            if (m) id = m[2];
+          }
+        }
+        if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+        return { id, start: parseTimeParam(u.searchParams.get('t') || u.searchParams.get('start')) };
+      } catch {
+        return null;
+      }
+    }
+
+    function downloadBlob(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    const slug = s => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'team';
+    function fileBase(teamNames) {
+      const d = new Date();
+      const pad = n => String(n).padStart(2, '0');
+      const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
+      return `${slug(teamNames.us)}-vs-${slug(teamNames.opp)}_${stamp}`;
+    }
+
+    function useElementHeight(ref, dep) {
+      const [h, setH] = useState(0);
+      useEffect(() => {
+        const el = ref.current;
+        if (!el) { setH(0); return; }
+        const ro = new ResizeObserver(() => setH(el.getBoundingClientRect().height));
+        ro.observe(el);
+        return () => ro.disconnect();
+      }, [dep]);
+      return h;
+    }
+
+    function useToast() {
+      const [toast, setToast] = useState(null);
+      const timer = useRef();
+      const show = useCallback((msg, tone = 'info') => {
+        clearTimeout(timer.current);
+        setToast({ msg, tone, id: Date.now() });
+        timer.current = setTimeout(() => setToast(null), 2600);
+      }, []);
+      return [toast, show];
+    }
+
+    /* ============================================================
+       Components
+       ============================================================ */
+    function VideoPanel({ video, onChange }) {
+      const [draft, setDraft] = useState(video.url);
+      const [error, setError] = useState('');
+      const parsed = useMemo(() => parseYouTube(video.url), [video.url]);
+
+      const submit = e => {
+        e.preventDefault();
+        if (!draft.trim()) { setError(''); onChange({ url: '' }); return; }
+        if (!parseYouTube(draft)) { setError('Not a recognized YouTube link. Use youtube.com/watch?v=… or youtu.be/…'); return; }
+        setError('');
+        onChange({ url: draft.trim() });
+      };
+
+      return (
+        <div className="bg-black text-slate-200">
+          <div className="mx-auto flex h-9 max-w-[1600px] items-center px-3">
+            <button
+              type="button"
+              onClick={() => onChange({ open: !video.open })}
+              aria-expanded={video.open}
+              className="flex items-center gap-2 rounded px-2 py-1 text-xs font-semibold uppercase tracking-wider text-slate-300 hover:bg-white/10 hover:text-white"
+            >
+              <span className={`inline-block transition-transform ${video.open ? 'rotate-90' : ''}`}>▶</span>
+              Game Film
+              <span className="font-normal normal-case tracking-normal text-slate-500">
+                {parsed ? (video.open ? '(click to collapse)' : '(video loaded, click to expand)') : '(optional YouTube embed)'}
+              </span>
+            </button>
+          </div>
+
+          {/* Kept mounted while collapsed so playback position is preserved. */}
+          <div className={video.open ? 'pb-3' : 'hidden'}>
+            <form onSubmit={submit} className="mx-auto flex max-w-[1600px] flex-wrap gap-2 px-3 pb-2">
+              <input
+                value={draft}
+                onChange={e => setDraft(e.target.value)}
+                placeholder="Paste a YouTube link: https://www.youtube.com/watch?v=… or https://youtu.be/…"
+                className="min-w-[16rem] flex-1 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
               />
+              <button type="submit" className="rounded-md bg-sky-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-sky-500">Load</button>
+              {video.url && (
+                <button type="button" onClick={() => { setDraft(''); setError(''); onChange({ url: '' }); }}
+                  className="rounded-md border border-slate-700 px-3 py-1.5 text-sm text-slate-300 hover:bg-white/10">Remove</button>
+              )}
+            </form>
+            {error && <p className="mx-auto max-w-[1600px] px-3 pb-2 text-sm text-rose-400">{error}</p>}
+            {parsed ? (
+              <div className="mx-auto px-3" style={{ width: 'min(100%, calc(36vh * 16 / 9))' }}>
+                <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-slate-900">
+                  <iframe
+                    key={parsed.id + ':' + parsed.start}
+                    className="absolute inset-0 h-full w-full"
+                    src={`https://www.youtube-nocookie.com/embed/${parsed.id}?rel=0&playsinline=1${parsed.start ? `&start=${parsed.start}` : ''}`}
+                    title="Game film"
+                    frameBorder="0"
+                    referrerPolicy="strict-origin-when-cross-origin"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                    allowFullScreen
+                  />
+                </div>
+              </div>
+            ) : (
+              <p className="mx-auto max-w-[1600px] px-3 text-sm text-slate-500">No video loaded.</p>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    function Scoreboard({ teamNames, score, status, rallyNumber, auth, onOpenRoster, onReset, onSignOut, onGoToLogin }) {
+      const isGoogle = auth.mode === 'google' && auth.user;
+      return (
+        <div className="bg-slate-900 text-white">
+          <div className="mx-auto grid max-w-[1600px] grid-cols-1 items-center gap-2 px-3 py-2 md:grid-cols-[1fr_auto_1fr]">
+            <div className="hidden md:block">
+              <div className="text-sm font-bold tracking-tight">🏐 Volleyball Stat Tracker</div>
+              <div className="text-[11px] text-slate-400">
+                {isGoogle ? `Signed in as ${auth.user.email || auth.user.name}` : 'Guest mode — sign in to save games'}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-center gap-3 sm:gap-5">
+              <div className="max-w-[10rem] truncate text-right text-xs font-semibold uppercase tracking-wider text-emerald-300" title={teamNames.us}>{teamNames.us}</div>
+              <div className="min-w-[2.5ch] text-center text-4xl font-black tabular-nums leading-none">{score.us}</div>
+              <div className="text-2xl font-light text-slate-500">:</div>
+              <div className="min-w-[2.5ch] text-center text-4xl font-black tabular-nums leading-none">{score.opp}</div>
+              <div className="max-w-[10rem] truncate text-xs font-semibold uppercase tracking-wider text-rose-300" title={teamNames.opp}>{teamNames.opp}</div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-2 md:justify-end">
+              <button
+                type="button"
+                onClick={onOpenRoster}
+                title={status.valid ? 'Lineup ready' : 'Exactly 6 named players must be Active'}
+                className={`rounded-full px-3 py-1 text-xs font-semibold ring-1 ${status.valid ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/40' : 'bg-amber-500/15 text-amber-300 ring-amber-500/50'}`}
+              >
+                Active Players: {status.namedCount} / {REQUIRED_ACTIVE}
+              </button>
+              <button type="button" onClick={onOpenRoster} className="rounded-md bg-white/10 px-3 py-1.5 text-xs font-semibold hover:bg-white/20">Roster / Subs</button>
+              <button type="button" onClick={onReset} className="rounded-md px-3 py-1.5 text-xs font-semibold text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/15">Reset Match</button>
+              {isGoogle ? (
+                <div className="flex items-center gap-2 rounded-full bg-white/10 py-0.5 pl-1 pr-2.5">
+                  {auth.user.picture ? (
+                    <img src={auth.user.picture} alt="" referrerPolicy="no-referrer" className="h-6 w-6 rounded-full object-cover" />
+                  ) : (
+                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-600 text-[11px] font-bold">
+                      {(auth.user.name || auth.user.email || '?')[0].toUpperCase()}
+                    </span>
+                  )}
+                  <span className="hidden max-w-[8rem] truncate text-xs font-medium text-slate-200 xl:inline" title={auth.user.email || auth.user.name}>
+                    {auth.user.name || auth.user.email}
+                  </span>
+                  <button type="button" onClick={onSignOut} className="text-[11px] font-semibold text-slate-300 hover:text-white">Sign out</button>
+                </div>
+              ) : (
+                <button type="button" onClick={onGoToLogin} className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500">
+                  Sign in
+                </button>
+              )}
             </div>
           </div>
-        ) : (
-          <p className="mx-auto max-w-[1600px] px-3 text-sm text-slate-500">No video loaded.</p>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function Scoreboard({ teamNames, score, status, rallyNumber, onOpenRoster, onReset }) {
-  return (
-    <div className="bg-slate-900 text-white">
-      <div className="mx-auto grid max-w-[1600px] grid-cols-1 items-center gap-2 px-3 py-2 md:grid-cols-[1fr_auto_1fr]">
-        <div className="hidden md:block">
-          <div className="text-sm font-bold tracking-tight">🏐 Volleyball Stat Tracker</div>
-          <div className="text-[11px] text-slate-400">Saved locally in this browser</div>
         </div>
-
-        <div className="flex items-center justify-center gap-3 sm:gap-5">
-          <div className="max-w-[10rem] truncate text-right text-xs font-semibold uppercase tracking-wider text-emerald-300" title={teamNames.us}>{teamNames.us}</div>
-          <div className="min-w-[2.5ch] text-center text-4xl font-black tabular-nums leading-none">{score.us}</div>
-          <div className="text-2xl font-light text-slate-500">:</div>
-          <div className="min-w-[2.5ch] text-center text-4xl font-black tabular-nums leading-none">{score.opp}</div>
-          <div className="max-w-[10rem] truncate text-xs font-semibold uppercase tracking-wider text-rose-300" title={teamNames.opp}>{teamNames.opp}</div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-center gap-2 md:justify-end">
-          <button
-            type="button"
-            onClick={onOpenRoster}
-            title={status.valid ? 'Lineup ready' : 'Exactly 6 named players must be Active'}
-            className={`rounded-full px-3 py-1 text-xs font-semibold ring-1 ${status.valid ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/40' : 'bg-amber-500/15 text-amber-300 ring-amber-500/50'}`}
-          >
-            Active Players: {status.namedCount} / {REQUIRED_ACTIVE}
-          </button>
-          <button type="button" onClick={onOpenRoster} className="rounded-md bg-white/10 px-3 py-1.5 text-xs font-semibold hover:bg-white/20">Roster / Subs</button>
-          <button type="button" onClick={onReset} className="rounded-md px-3 py-1.5 text-xs font-semibold text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/15">Reset Match</button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function StagingBar({ currentRally, playersById, rallyNumber, hasRallies, dispatch, onUndoRally }) {
-  const scrollRef = useRef(null);
-  useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollLeft = scrollRef.current.scrollWidth;
-  }, [currentRally.length]);
-  const empty = currentRally.length === 0;
-  const btn = 'rounded-md px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40';
-
-  return (
-    <div className="border-t border-slate-700 bg-slate-800 text-white">
-      <div className="mx-auto flex max-w-[1600px] flex-col gap-2 px-3 py-2 xl:flex-row xl:items-center">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="shrink-0 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Rally #{rallyNumber}</span>
-          <div ref={scrollRef} className="thin-scroll flex min-h-[2.25rem] flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap rounded-md bg-slate-950/60 px-2 py-1">
-            {empty ? (
-              <span className="text-sm italic text-slate-500">No actions queued. Select a player, then tap an action below — or tap an Opponent button.</span>
-            ) : currentRally.map((a, i) => {
-              const info = ACTION_INFO[a.actionType];
-              const p = playersById[a.playerId];
-              return (
-                <React.Fragment key={a.timestamp + '-' + i}>
-                  {i > 0 && <span className="text-slate-500">→</span>}
-                  <span className="inline-flex items-center gap-1.5 rounded bg-slate-700/70 px-2 py-0.5 text-xs">
-                    <span className={`h-1.5 w-1.5 rounded-full ${TONE_DOT[info.tone]}`} />
-                    <span className="font-semibold">{p ? (p.name.trim() || 'Unnamed') : 'Unknown'}:</span>
-                    <span className="text-slate-200">{info.label}</span>
-                  </span>
-                </React.Fragment>
-              );
-            })}
-          </div>
-        </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <button type="button" disabled={empty} onClick={() => dispatch({ type: 'UNDO_ACTION' })} className={`${btn} bg-slate-700 hover:bg-slate-600`}>↶ Undo Last Action</button>
-          <button type="button" disabled={empty} onClick={() => dispatch({ type: 'CLEAR_RALLY' })} className={`${btn} bg-slate-700 hover:bg-slate-600`}>Clear Rally</button>
-          <span className="mx-1 hidden h-6 w-px bg-slate-600 sm:block" />
-          <button type="button" disabled={!hasRallies} onClick={onUndoRally} className={`${btn} text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-400/10`}>↶ Undo Last Rally</button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-const STAT_BTN_SIZE = 'w-32 h-14 sm:w-36 sm:h-14 md:w-40 md:h-14 shrink-0';
-
-function ActionButton({ action, disabled, awaitingPlayer, onClick }) {
-  const [flash, setFlash] = useState(false);
-  const timer = useRef();
-  useEffect(() => () => clearTimeout(timer.current), []);
-  return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={() => {
-        onClick();
-        setFlash(true);
-        clearTimeout(timer.current);
-        timer.current = setTimeout(() => setFlash(false), 220);
-      }}
-      className={`${STAT_BTN_SIZE} flex items-center justify-center select-none rounded-lg border px-2 text-center text-xs sm:text-sm font-semibold leading-tight transition active:scale-95 disabled:cursor-not-allowed ${awaitingPlayer ? 'disabled:opacity-55' : 'disabled:opacity-40'} ${TONE_BTN[action.tone]} ${flash ? 'ring-2 ring-blue-500 ring-offset-1' : ''}`}
-    >
-      {action.label}
-    </button>
-  );
-}
-
-function ActionGrid({ status, currentRally, maxHeight, teamNames, dispatch, onOpenRoster, showToast }) {
-  const { lineup, valid } = status;
-  const [selectedPlayerIds, setSelectedPlayerIds] = useState([]);
-
-  const selectedPlayers = useMemo(() => {
-    if (!valid) return [];
-    const byId = new Map(lineup.map(p => [p.id, p]));
-    return selectedPlayerIds.map(id => byId.get(id)).filter(Boolean);
-  }, [valid, lineup, selectedPlayerIds]);
-
-  const selectedSet = useMemo(() => new Set(selectedPlayers.map(p => p.id)), [selectedPlayers]);
-  const isMultiSelect = selectedPlayers.length > 1;
-
-  useEffect(() => {
-    if (selectedPlayerIds.length !== selectedPlayers.length) {
-      setSelectedPlayerIds(selectedPlayers.map(p => p.id));
+      );
     }
-  }, [selectedPlayerIds, selectedPlayers]);
 
-  useEffect(() => {
-    if (selectedPlayerIds.length === 0) return;
-    const onKeyDown = e => { if (e.key === 'Escape') setSelectedPlayerIds([]); };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedPlayerIds.length]);
+    function StagingBar({ currentRally, playersById, rallyNumber, hasRallies, dispatch, onUndoRally }) {
+      const scrollRef = useRef(null);
+      useEffect(() => {
+        if (scrollRef.current) scrollRef.current.scrollLeft = scrollRef.current.scrollWidth;
+      }, [currentRally.length]);
+      const empty = currentRally.length === 0;
+      const btn = 'rounded-md px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40';
 
-  const rallyCounts = useMemo(() => {
-    const c = {};
-    currentRally.forEach(a => { c[a.playerId] = (c[a.playerId] || 0) + 1; });
-    return c;
-  }, [currentRally]);
-
-  let message = null;
-  if (!valid) {
-    const parts = [`Active Players: ${status.namedCount} / ${REQUIRED_ACTIVE}.`];
-    if (status.unnamed) parts.push(`${status.unnamed} active slot${status.unnamed > 1 ? 's need' : ' needs'} a name.`);
-    parts.push('Exactly 6 named players must be Active to record actions.');
-    message = parts.join(' ');
-  }
-
-  const togglePlayer = id => {
-    setSelectedPlayerIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
-  };
-
-  const handleActionClick = (action, endsRally) => {
-    if (!valid || selectedPlayers.length === 0) return;
-    if (isMultiSelect) {
-      if (action.type !== 'BLOCK_SOLO') return;
-      dispatch({
-        type: 'ADD_AND_END_RALLY',
-        items: selectedPlayers.map(p => ({ playerId: p.id, actionType: 'BLOCK_ASSIST' })),
-        winner: 'us',
-      });
-      showToast(`Point: ${teamNames.us} (Block Assist: ${selectedPlayers.map(p => p.name).join(', ')})`);
-      setSelectedPlayerIds([]);
-      return;
-    }
-    const player = selectedPlayers[0];
-    if (endsRally) {
-      dispatch({ type: 'ADD_AND_END_RALLY', playerId: player.id, actionType: action.type, winner: endsRally });
-      showToast(`Point: ${endsRally === 'us' ? teamNames.us : teamNames.opp} (${player.name}: ${action.label})`);
-    } else {
-      dispatch({ type: 'ADD_ACTION', playerId: player.id, actionType: action.type });
-    }
-    setSelectedPlayerIds([]);
-  };
-
-  const handleOpponentClick = oppAction => {
-    if (!valid || isMultiSelect) return;
-    dispatch({ type: 'END_RALLY', winner: oppAction.winner, outcome: oppAction.outcome });
-    showToast(`Point: ${oppAction.winner === 'us' ? teamNames.us : teamNames.opp} (${oppAction.label})`);
-    setSelectedPlayerIds([]);
-  };
-
-  return (
-    <section className="overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-slate-200">
-      {message && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-900">
-          <span>⚠ {message}</span>
-          <button type="button" onClick={onOpenRoster} className="rounded-md bg-amber-500 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-600">Open Roster</button>
-        </div>
-      )}
-      <div className="thin-scroll overflow-auto overscroll-contain" style={{ maxHeight }}>
-        {lineup.length === 0 ? (
-          <div className="p-10 text-center text-slate-500">
-            No active players yet. <button type="button" onClick={onOpenRoster} className="font-semibold text-blue-600 underline">Set up your roster</button> to begin.
-          </div>
-        ) : (
-          <div className="flex min-w-max">
-            {/* Left column: Players */}
-            <div className="sticky left-0 z-10 flex shrink-0 flex-col border-r border-slate-200 bg-slate-50 p-3">
-              <div className="mb-2.5 flex items-center justify-between px-0.5">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">1. Players</span>
-                {selectedPlayers.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setSelectedPlayerIds([])}
-                    className="text-[11px] font-semibold text-blue-600 hover:underline"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-              <div className="flex flex-col gap-2">
-                {lineup.map(p => {
-                  const isSelected = selectedSet.has(p.id);
-                  const count = rallyCounts[p.id] || 0;
+      return (
+        <div className="border-t border-slate-700 bg-slate-800 text-white">
+          <div className="mx-auto flex max-w-[1600px] flex-col gap-2 px-3 py-2 xl:flex-row xl:items-center">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span className="shrink-0 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Rally #{rallyNumber}</span>
+              <div ref={scrollRef} className="thin-scroll flex min-h-[2.25rem] flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap rounded-md bg-slate-950/60 px-2 py-1">
+                {empty ? (
+                  <span className="text-sm italic text-slate-500">No actions queued. Select a player, then tap an action below — or tap an Opponent button.</span>
+                ) : currentRally.map((a, i) => {
+                  const info = ACTION_INFO[a.actionType];
+                  const p = playersById[a.playerId];
                   return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      disabled={!valid}
-                      aria-pressed={isSelected}
-                      onClick={() => togglePlayer(p.id)}
-                      title={p.name}
-                      className={`${STAT_BTN_SIZE} flex flex-col items-center justify-center gap-0.5 select-none rounded-lg border px-2 text-center transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
-                        isSelected
-                          ? 'border-blue-600 bg-blue-600 text-white shadow-sm ring-2 ring-blue-300'
-                          : 'border-slate-300 bg-white text-slate-800 hover:border-blue-400 hover:bg-blue-50/70'
-                      }`}
-                    >
-                      <span className="max-w-full truncate text-xs sm:text-sm font-bold leading-tight">{p.name}</span>
-                      {(p.position || count > 0) && (
-                        <span className="flex items-center gap-1.5 text-[10px] font-semibold leading-none">
-                          {p.position && (
-                            <span className={`rounded px-1.5 py-0.5 ${isSelected ? 'bg-blue-500 text-blue-50' : 'bg-slate-200 text-slate-600'}`}>
-                              {p.position}
-                            </span>
-                          )}
-                          {count > 0 && (
-                            <span className={isSelected ? 'text-blue-100' : 'text-slate-400'}>
-                              {count} in rally
-                            </span>
-                          )}
-                        </span>
-                      )}
-                    </button>
+                    <React.Fragment key={a.timestamp + '-' + i}>
+                      {i > 0 && <span className="text-slate-500">→</span>}
+                      <span className="inline-flex items-center gap-1.5 rounded bg-slate-700/70 px-2 py-0.5 text-xs">
+                        <span className={`h-1.5 w-1.5 rounded-full ${TONE_DOT[info.tone]}`} />
+                        <span className="font-semibold">{p ? (p.name.trim() || 'Unnamed') : 'Unknown'}:</span>
+                        <span className="text-slate-200">{info.label}</span>
+                      </span>
+                    </React.Fragment>
                   );
                 })}
               </div>
             </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <button type="button" disabled={empty} onClick={() => dispatch({ type: 'UNDO_ACTION' })} className={`${btn} bg-slate-700 hover:bg-slate-600`}>↶ Undo Last Action</button>
+              <button type="button" disabled={empty} onClick={() => dispatch({ type: 'CLEAR_RALLY' })} className={`${btn} bg-slate-700 hover:bg-slate-600`}>Clear Rally</button>
+              <span className="mx-1 hidden h-6 w-px bg-slate-600 sm:block" />
+              <button type="button" disabled={!hasRallies} onClick={onUndoRally} className={`${btn} text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-400/10`}>↶ Undo Last Rally</button>
+            </div>
+          </div>
+        </div>
+      );
+    }
 
-            {/* Right area: Actions */}
-            <div className="flex flex-1 flex-col p-3">
-              <div className="mb-2.5 flex items-center gap-2 px-0.5">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">2. Actions</span>
-                {isMultiSelect ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
-                    Block Assist for {selectedPlayers.map(p => p.name).join(', ')} — click Block
-                  </span>
-                ) : selectedPlayers.length === 1 ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-semibold text-blue-800">
-                    Recording for {selectedPlayers[0].name}
-                    {selectedPlayers[0].position ? ` (${selectedPlayers[0].position})` : ''}
-                  </span>
-                ) : (
-                  <span className="text-xs text-slate-400">Select a player on the left (or multiple for Block Assist)</span>
-                )}
+    const STAT_BTN_SIZE = 'w-32 h-14 sm:w-36 sm:h-14 md:w-40 md:h-14 shrink-0';
+
+    function ActionButton({ action, disabled, awaitingPlayer, onClick }) {
+      const [flash, setFlash] = useState(false);
+      const timer = useRef();
+      useEffect(() => () => clearTimeout(timer.current), []);
+      return (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => {
+            onClick();
+            setFlash(true);
+            clearTimeout(timer.current);
+            timer.current = setTimeout(() => setFlash(false), 220);
+          }}
+          className={`${STAT_BTN_SIZE} flex items-center justify-center select-none rounded-lg border px-2 text-center text-xs sm:text-sm font-semibold leading-tight transition active:scale-95 disabled:cursor-not-allowed ${awaitingPlayer ? 'disabled:opacity-55' : 'disabled:opacity-40'} ${TONE_BTN[action.tone]} ${flash ? 'ring-2 ring-blue-500 ring-offset-1' : ''}`}
+        >
+          {action.label}
+        </button>
+      );
+    }
+
+    function ActionGrid({ status, currentRally, maxHeight, teamNames, dispatch, onOpenRoster, showToast }) {
+      const { lineup, valid } = status;
+      const [selectedPlayerIds, setSelectedPlayerIds] = useState([]);
+
+      const selectedPlayers = useMemo(() => {
+        if (!valid) return [];
+        const byId = new Map(lineup.map(p => [p.id, p]));
+        return selectedPlayerIds.map(id => byId.get(id)).filter(Boolean);
+      }, [valid, lineup, selectedPlayerIds]);
+
+      const selectedSet = useMemo(() => new Set(selectedPlayers.map(p => p.id)), [selectedPlayers]);
+      const isMultiSelect = selectedPlayers.length > 1;
+
+      useEffect(() => {
+        if (selectedPlayerIds.length !== selectedPlayers.length) {
+          setSelectedPlayerIds(selectedPlayers.map(p => p.id));
+        }
+      }, [selectedPlayerIds, selectedPlayers]);
+
+      useEffect(() => {
+        if (selectedPlayerIds.length === 0) return;
+        const onKeyDown = e => { if (e.key === 'Escape') setSelectedPlayerIds([]); };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [selectedPlayerIds.length]);
+
+      const rallyCounts = useMemo(() => {
+        const c = {};
+        currentRally.forEach(a => { c[a.playerId] = (c[a.playerId] || 0) + 1; });
+        return c;
+      }, [currentRally]);
+
+      let message = null;
+      if (!valid) {
+        const parts = [`Active Players: ${status.namedCount} / ${REQUIRED_ACTIVE}.`];
+        if (status.unnamed) parts.push(`${status.unnamed} active slot${status.unnamed > 1 ? 's need' : ' needs'} a name.`);
+        parts.push('Exactly 6 named players must be Active to record actions.');
+        message = parts.join(' ');
+      }
+
+      const togglePlayer = id => {
+        setSelectedPlayerIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+      };
+
+      const handleActionClick = (action, endsRally) => {
+        if (!valid || selectedPlayers.length === 0) return;
+        if (isMultiSelect) {
+          if (action.type !== 'BLOCK_SOLO') return;
+          dispatch({
+            type: 'ADD_AND_END_RALLY',
+            items: selectedPlayers.map(p => ({ playerId: p.id, actionType: 'BLOCK_ASSIST' })),
+            winner: 'us',
+          });
+          showToast(`Point: ${teamNames.us} (Block Assist: ${selectedPlayers.map(p => p.name).join(', ')})`);
+          setSelectedPlayerIds([]);
+          return;
+        }
+        const player = selectedPlayers[0];
+        if (endsRally) {
+          dispatch({ type: 'ADD_AND_END_RALLY', playerId: player.id, actionType: action.type, winner: endsRally });
+          showToast(`Point: ${endsRally === 'us' ? teamNames.us : teamNames.opp} (${player.name}: ${action.label})`);
+        } else {
+          dispatch({ type: 'ADD_ACTION', playerId: player.id, actionType: action.type });
+        }
+        setSelectedPlayerIds([]);
+      };
+
+      const handleOpponentClick = oppAction => {
+        if (!valid || isMultiSelect) return;
+        dispatch({ type: 'END_RALLY', winner: oppAction.winner, outcome: oppAction.outcome });
+        showToast(`Point: ${oppAction.winner === 'us' ? teamNames.us : teamNames.opp} (${oppAction.label})`);
+        setSelectedPlayerIds([]);
+      };
+
+      return (
+        <section className="overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-slate-200">
+          {message && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-900">
+              <span>⚠ {message}</span>
+              <button type="button" onClick={onOpenRoster} className="rounded-md bg-amber-500 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-600">Open Roster</button>
+            </div>
+          )}
+          <div className="thin-scroll overflow-auto overscroll-contain" style={{ maxHeight }}>
+            {lineup.length === 0 ? (
+              <div className="p-10 text-center text-slate-500">
+                No active players yet. <button type="button" onClick={onOpenRoster} className="font-semibold text-blue-600 underline">Set up your roster</button> to begin.
               </div>
-              <div className="flex items-start gap-3">
-                {ACTION_COLUMNS.map(col => (
-                  <div key={col.key} className="flex shrink-0 flex-col gap-2">
-                    <div className={`rounded-md border px-2 py-1 text-center text-[11px] font-bold uppercase tracking-wider ${col.header}`}>
-                      {col.label}
-                    </div>
-                    {col.actions.map(a => {
-                      const isDisabled = !valid || selectedPlayers.length === 0 || (isMultiSelect && a.type !== 'BLOCK_SOLO');
+            ) : (
+              <div className="flex min-w-max">
+                {/* Left column: Players */}
+                <div className="sticky left-0 z-10 flex shrink-0 flex-col border-r border-slate-200 bg-slate-50 p-3">
+                  <div className="mb-2.5 flex items-center justify-between px-0.5">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">1. Players</span>
+                    {selectedPlayers.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPlayerIds([])}
+                        className="text-[11px] font-semibold text-blue-600 hover:underline"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    {lineup.map(p => {
+                      const isSelected = selectedSet.has(p.id);
+                      const count = rallyCounts[p.id] || 0;
                       return (
-                        <ActionButton
-                          key={a.type}
-                          action={a}
-                          disabled={isDisabled}
-                          awaitingPlayer={valid && selectedPlayers.length === 0}
-                          onClick={() => handleActionClick(a, col.endsRally)}
-                        />
+                        <button
+                          key={p.id}
+                          type="button"
+                          disabled={!valid}
+                          aria-pressed={isSelected}
+                          onClick={() => togglePlayer(p.id)}
+                          title={p.name}
+                          className={`${STAT_BTN_SIZE} flex flex-col items-center justify-center gap-0.5 select-none rounded-lg border px-2 text-center transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${isSelected
+                            ? 'border-blue-600 bg-blue-600 text-white shadow-sm ring-2 ring-blue-300'
+                            : 'border-slate-300 bg-white text-slate-800 hover:border-blue-400 hover:bg-blue-50/70'
+                            }`}
+                        >
+                          <span className="max-w-full truncate text-xs sm:text-sm font-bold leading-tight">{p.name}</span>
+                          {(p.position || count > 0) && (
+                            <span className="flex items-center gap-1.5 text-[10px] font-semibold leading-none">
+                              {p.position && (
+                                <span className={`rounded px-1.5 py-0.5 ${isSelected ? 'bg-blue-500 text-blue-50' : 'bg-slate-200 text-slate-600'}`}>
+                                  {p.position}
+                                </span>
+                              )}
+                              {count > 0 && (
+                                <span className={isSelected ? 'text-blue-100' : 'text-slate-400'}>
+                                  {count} in rally
+                                </span>
+                              )}
+                            </span>
+                          )}
+                        </button>
                       );
                     })}
                   </div>
-                ))}
+                </div>
 
-                {/* Separated Opponent column (no player selection required) */}
-                <div className="ml-2 flex shrink-0 flex-col gap-2 border-l-2 border-dashed border-slate-200 pl-5">
-                  <div className="rounded-md border border-slate-300 bg-slate-100 px-2 py-1 text-center text-[11px] font-bold uppercase tracking-wider text-slate-700">
-                    Opponent
+                {/* Right area: Actions */}
+                <div className="flex flex-1 flex-col p-3">
+                  <div className="mb-2.5 flex items-center gap-2 px-0.5">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">2. Actions</span>
+                    {isMultiSelect ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
+                        Block Assist for {selectedPlayers.map(p => p.name).join(', ')} — click Block
+                      </span>
+                    ) : selectedPlayers.length === 1 ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-semibold text-blue-800">
+                        Recording for {selectedPlayers[0].name}
+                        {selectedPlayers[0].position ? ` (${selectedPlayers[0].position})` : ''}
+                      </span>
+                    ) : (
+                      <span className="text-xs text-slate-400">Select a player on the left (or multiple for Block Assist)</span>
+                    )}
                   </div>
-                  {OPPONENT_ACTIONS.map(a => (
-                    <ActionButton
-                      key={a.type}
-                      action={a}
-                      disabled={!valid || isMultiSelect}
-                      awaitingPlayer={false}
-                      onClick={() => handleOpponentClick(a)}
-                    />
-                  ))}
-                  <span className="max-w-[8rem] sm:max-w-[9rem] md:max-w-[10rem] text-center text-[11px] leading-snug text-slate-400">
-                    Ends rally immediately without selecting a player
-                  </span>
+                  <div className="flex items-start gap-3">
+                    {ACTION_COLUMNS.map(col => (
+                      <div key={col.key} className="flex shrink-0 flex-col gap-2">
+                        <div className={`rounded-md border px-2 py-1 text-center text-[11px] font-bold uppercase tracking-wider ${col.header}`}>
+                          {col.label}
+                        </div>
+                        {col.actions.map(a => {
+                          const isDisabled = !valid || selectedPlayers.length === 0 || (isMultiSelect && a.type !== 'BLOCK_SOLO');
+                          return (
+                            <ActionButton
+                              key={a.type}
+                              action={a}
+                              disabled={isDisabled}
+                              awaitingPlayer={valid && selectedPlayers.length === 0}
+                              onClick={() => handleActionClick(a, col.endsRally)}
+                            />
+                          );
+                        })}
+                      </div>
+                    ))}
+
+                    {/* Separated Opponent column (no player selection required) */}
+                    <div className="ml-2 flex shrink-0 flex-col gap-2 border-l-2 border-dashed border-slate-200 pl-5">
+                      <div className="rounded-md border border-slate-300 bg-slate-100 px-2 py-1 text-center text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                        Opponent
+                      </div>
+                      {OPPONENT_ACTIONS.map(a => (
+                        <ActionButton
+                          key={a.type}
+                          action={a}
+                          disabled={!valid || isMultiSelect}
+                          awaitingPlayer={false}
+                          onClick={() => handleOpponentClick(a)}
+                        />
+                      ))}
+                      <span className="max-w-[8rem] sm:max-w-[9rem] md:max-w-[10rem] text-center text-[11px] leading-snug text-slate-400">
+                        Ends rally immediately without selecting a player
+                      </span>
+                    </div>
+                  </div>
                 </div>
               </div>
+            )}
+          </div>
+        </section>
+      );
+    }
+
+    function StatsSection({ table, teamNames, score, rallyCount, showToast }) {
+      const captureRef = useRef(null);
+      const [busy, setBusy] = useState(null);
+      const headers = ['Player', ...COLUMNS.map(c => c.label)];
+      const allRows = [...table.rows, table.totals];
+      const dateStr = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+      const scoreLine = `${teamNames.us} ${score.us} - ${score.opp} ${teamNames.opp}`;
+
+      const exportCSV = () => {
+        const esc = v => (/[",\n\r]/.test(v) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
+        const lines = [headers, ...allRows.map(r => [r.label, ...r.cells])].map(row => row.map(esc).join(','));
+        downloadBlob(new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }), `${fileBase(teamNames)}.csv`);
+        showToast('CSV exported');
+      };
+
+      const exportPNG = async () => {
+        const el = captureRef.current;
+        if (!el) return;
+        setBusy('png');
+        try {
+          const canvas = await window.html2canvas(el, {
+            scale: Math.max(2, window.devicePixelRatio || 1),
+            backgroundColor: '#ffffff',
+            logging: false,
+            windowWidth: Math.max(document.documentElement.clientWidth, el.scrollWidth + 80),
+            onclone: doc => {
+              const c = doc.getElementById('stats-capture');
+              if (!c) return;
+              c.style.width = 'max-content';
+              c.querySelectorAll('[data-export-scroll]').forEach(n => { n.style.overflow = 'visible'; });
+              c.querySelectorAll('.sticky').forEach(n => { n.style.position = 'static'; });
+            },
+          });
+          await new Promise((resolve, reject) => canvas.toBlob(b => {
+            if (!b) return reject(new Error('PNG encoding failed'));
+            downloadBlob(b, `${fileBase(teamNames)}.png`);
+            resolve();
+          }, 'image/png'));
+          showToast('PNG exported');
+        } catch (e) {
+          console.error(e);
+          showToast('PNG export failed', 'error');
+        } finally {
+          setBusy(null);
+        }
+      };
+
+      const exportPDF = () => {
+        setBusy('pdf');
+        try {
+          const { jsPDF } = window.jspdf;
+          const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'letter' });
+          const pageW = doc.internal.pageSize.getWidth();
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(18);
+          doc.text('Volleyball Match Stats', 40, 44);
+          doc.setFontSize(14);
+          doc.text(scoreLine, 40, 66);
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(9);
+          doc.setTextColor(100);
+          doc.text(`${rallyCount} rallies  |  ${dateStr}`, pageW - 40, 44, { align: 'right' });
+          doc.setTextColor(0);
+          doc.autoTable({
+            startY: 82,
+            head: [
+              [{ content: '', styles: { fillColor: [255, 255, 255] } }, ...COLUMN_GROUPS.map(g => ({ content: g.name, colSpan: g.span }))],
+              headers,
+            ],
+            body: table.rows.map(r => [r.label, ...r.cells]),
+            foot: [[table.totals.label, ...table.totals.cells]],
+            showFoot: 'lastPage',
+            theme: 'grid',
+            margin: { left: 40, right: 40 },
+            styles: { fontSize: 8, halign: 'center', cellPadding: 4, lineColor: [203, 213, 225], lineWidth: 0.5 },
+            headStyles: { fillColor: [15, 23, 42], textColor: 255, fontStyle: 'bold' },
+            footStyles: { fillColor: [226, 232, 240], textColor: 15, fontStyle: 'bold' },
+            alternateRowStyles: { fillColor: [248, 250, 252] },
+            columnStyles: { 0: { halign: 'left', cellWidth: 120 } },
+          });
+          doc.save(`${fileBase(teamNames)}.pdf`);
+          showToast('PDF exported');
+        } catch (e) {
+          console.error(e);
+          showToast('PDF export failed', 'error');
+        } finally {
+          setBusy(null);
+        }
+      };
+
+      const expBtn = 'rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-50';
+      const groupStart = new Set();
+      let idx = 0;
+      COLUMN_GROUPS.forEach(g => { groupStart.add(idx); idx += g.span; });
+      const cellBorder = i => (groupStart.has(i) ? 'border-l border-slate-300' : '');
+
+      return (
+        <section className="rounded-xl bg-white shadow-sm ring-1 ring-slate-200">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
+            <div>
+              <h2 className="text-lg font-bold">Stats</h2>
+              <p className="text-xs text-slate-500">Updates only when a rally is committed or undone. Hover column headers for formulas.</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={exportCSV} className={expBtn}>Export CSV</button>
+              <button type="button" onClick={exportPNG} disabled={!!busy} className={expBtn}>{busy === 'png' ? 'Rendering…' : 'Export PNG'}</button>
+              <button type="button" onClick={exportPDF} disabled={!!busy} className={expBtn}>{busy === 'pdf' ? 'Building…' : 'Export PDF'}</button>
             </div>
           </div>
-        )}
-      </div>
-    </section>
-  );
-}
 
-function StatsSection({ table, teamNames, score, rallyCount, showToast }) {
-  const captureRef = useRef(null);
-  const [busy, setBusy] = useState(null);
-  const headers = ['Player', ...COLUMNS.map(c => c.label)];
-  const allRows = [...table.rows, table.totals];
-  const dateStr = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
-  const scoreLine = `${teamNames.us} ${score.us} - ${score.opp} ${teamNames.opp}`;
-
-  const exportCSV = () => {
-    const esc = v => (/[",\n\r]/.test(v) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
-    const lines = [headers, ...allRows.map(r => [r.label, ...r.cells])].map(row => row.map(esc).join(','));
-    downloadBlob(new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }), `${fileBase(teamNames)}.csv`);
-    showToast('CSV exported');
-  };
-
-  const exportPNG = async () => {
-    const el = captureRef.current;
-    if (!el) return;
-    setBusy('png');
-    try {
-      const canvas = await window.html2canvas(el, {
-        scale: Math.max(2, window.devicePixelRatio || 1),
-        backgroundColor: '#ffffff',
-        logging: false,
-        windowWidth: Math.max(document.documentElement.clientWidth, el.scrollWidth + 80),
-        onclone: doc => {
-          const c = doc.getElementById('stats-capture');
-          if (!c) return;
-          c.style.width = 'max-content';
-          c.querySelectorAll('[data-export-scroll]').forEach(n => { n.style.overflow = 'visible'; });
-          c.querySelectorAll('.sticky').forEach(n => { n.style.position = 'static'; });
-        },
-      });
-      await new Promise((resolve, reject) => canvas.toBlob(b => {
-        if (!b) return reject(new Error('PNG encoding failed'));
-        downloadBlob(b, `${fileBase(teamNames)}.png`);
-        resolve();
-      }, 'image/png'));
-      showToast('PNG exported');
-    } catch (e) {
-      console.error(e);
-      showToast('PNG export failed', 'error');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const exportPDF = () => {
-    setBusy('pdf');
-    try {
-      const { jsPDF } = window.jspdf;
-      const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'letter' });
-      const pageW = doc.internal.pageSize.getWidth();
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(18);
-      doc.text('Volleyball Match Stats', 40, 44);
-      doc.setFontSize(14);
-      doc.text(scoreLine, 40, 66);
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(100);
-      doc.text(`${rallyCount} rallies  |  ${dateStr}`, pageW - 40, 44, { align: 'right' });
-      doc.setTextColor(0);
-      doc.autoTable({
-        startY: 82,
-        head: [
-          [{ content: '', styles: { fillColor: [255, 255, 255] } }, ...COLUMN_GROUPS.map(g => ({ content: g.name, colSpan: g.span }))],
-          headers,
-        ],
-        body: table.rows.map(r => [r.label, ...r.cells]),
-        foot: [[table.totals.label, ...table.totals.cells]],
-        showFoot: 'lastPage',
-        theme: 'grid',
-        margin: { left: 40, right: 40 },
-        styles: { fontSize: 8, halign: 'center', cellPadding: 4, lineColor: [203, 213, 225], lineWidth: 0.5 },
-        headStyles: { fillColor: [15, 23, 42], textColor: 255, fontStyle: 'bold' },
-        footStyles: { fillColor: [226, 232, 240], textColor: 15, fontStyle: 'bold' },
-        alternateRowStyles: { fillColor: [248, 250, 252] },
-        columnStyles: { 0: { halign: 'left', cellWidth: 120 } },
-      });
-      doc.save(`${fileBase(teamNames)}.pdf`);
-      showToast('PDF exported');
-    } catch (e) {
-      console.error(e);
-      showToast('PDF export failed', 'error');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const expBtn = 'rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-50';
-  const groupStart = new Set();
-  let idx = 0;
-  COLUMN_GROUPS.forEach(g => { groupStart.add(idx); idx += g.span; });
-  const cellBorder = i => (groupStart.has(i) ? 'border-l border-slate-300' : '');
-
-  return (
-    <section className="rounded-xl bg-white shadow-sm ring-1 ring-slate-200">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
-        <div>
-          <h2 className="text-lg font-bold">Stats</h2>
-          <p className="text-xs text-slate-500">Updates only when a rally is committed or undone. Hover column headers for formulas.</p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button type="button" onClick={exportCSV} className={expBtn}>Export CSV</button>
-          <button type="button" onClick={exportPNG} disabled={!!busy} className={expBtn}>{busy === 'png' ? 'Rendering…' : 'Export PNG'}</button>
-          <button type="button" onClick={exportPDF} disabled={!!busy} className={expBtn}>{busy === 'pdf' ? 'Building…' : 'Export PDF'}</button>
-        </div>
-      </div>
-
-      <div id="stats-capture" ref={captureRef} className="bg-white p-4">
-        <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
-          <div>
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Match Score</div>
-            <div className="text-2xl font-black tracking-tight">
-              {teamNames.us} <span className="text-emerald-600">{score.us}</span>
-              <span className="mx-2 font-light text-slate-400">–</span>
-              <span className="text-rose-600">{score.opp}</span> {teamNames.opp}
+          <div id="stats-capture" ref={captureRef} className="bg-white p-4">
+            <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Match Score</div>
+                <div className="text-2xl font-black tracking-tight">
+                  {teamNames.us} <span className="text-emerald-600">{score.us}</span>
+                  <span className="mx-2 font-light text-slate-400">–</span>
+                  <span className="text-rose-600">{score.opp}</span> {teamNames.opp}
+                </div>
+              </div>
+              <div className="text-xs text-slate-500">{rallyCount} rallies · {dateStr}</div>
             </div>
-          </div>
-          <div className="text-xs text-slate-500">{rallyCount} rallies · {dateStr}</div>
-        </div>
 
-        <div data-export-scroll className="thin-scroll overflow-x-auto">
-          <table className="min-w-full border-collapse text-sm tabular-nums">
-            <thead>
-              <tr className="bg-slate-800 text-[10px] uppercase tracking-wider text-slate-200">
-                <th className="sticky left-0 bg-slate-800 px-3 py-1" />
-                {COLUMN_GROUPS.map((g, gi) => (
-                  <th key={g.name} colSpan={g.span} className={`px-2 py-1 text-center font-semibold ${gi > 0 ? 'border-l border-slate-600' : ''}`}>{g.name}</th>
-                ))}
-              </tr>
-              <tr className="bg-slate-100 text-xs text-slate-700">
-                <th className="sticky left-0 bg-slate-100 px-3 py-2 text-left font-semibold">Player</th>
-                {COLUMNS.map((c, i) => (
-                  <th key={c.key} title={c.title} className={`cursor-help whitespace-nowrap px-2 py-2 text-center font-semibold ${cellBorder(i)}`}>{c.label}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {table.rows.length === 0 && (
-                <tr><td colSpan={COLUMNS.length + 1} className="px-3 py-6 text-center text-slate-400">No players yet.</td></tr>
-              )}
-              {table.rows.map(r => (
-                <tr key={r.id} className="border-b border-slate-100 odd:bg-white even:bg-slate-50/70">
-                  <td className="sticky left-0 whitespace-nowrap bg-inherit px-3 py-1.5 font-medium">
-                    {r.label}
-                    {r.active && <span className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-emerald-500 align-middle" title="On court" />}
-                  </td>
-                  {r.cells.map((v, i) => (
-                    <td key={i} className={`px-2 py-1.5 text-center ${i < 6 ? 'text-slate-900' : 'text-slate-600'} ${cellBorder(i)}`}>{v}</td>
+            <div data-export-scroll className="thin-scroll overflow-x-auto">
+              <table className="min-w-full border-collapse text-sm tabular-nums">
+                <thead>
+                  <tr className="bg-slate-800 text-[10px] uppercase tracking-wider text-slate-200">
+                    <th className="sticky left-0 bg-slate-800 px-3 py-1" />
+                    {COLUMN_GROUPS.map((g, gi) => (
+                      <th key={g.name} colSpan={g.span} className={`px-2 py-1 text-center font-semibold ${gi > 0 ? 'border-l border-slate-600' : ''}`}>{g.name}</th>
+                    ))}
+                  </tr>
+                  <tr className="bg-slate-100 text-xs text-slate-700">
+                    <th className="sticky left-0 bg-slate-100 px-3 py-2 text-left font-semibold">Player</th>
+                    {COLUMNS.map((c, i) => (
+                      <th key={c.key} title={c.title} className={`cursor-help whitespace-nowrap px-2 py-2 text-center font-semibold ${cellBorder(i)}`}>{c.label}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {table.rows.length === 0 && (
+                    <tr><td colSpan={COLUMNS.length + 1} className="px-3 py-6 text-center text-slate-400">No players yet.</td></tr>
+                  )}
+                  {table.rows.map(r => (
+                    <tr key={r.id} className="border-b border-slate-100 odd:bg-white even:bg-slate-50/70">
+                      <td className="sticky left-0 whitespace-nowrap bg-inherit px-3 py-1.5 font-medium">
+                        {r.label}
+                        {r.active && <span className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-emerald-500 align-middle" title="On court" />}
+                      </td>
+                      {r.cells.map((v, i) => (
+                        <td key={i} className={`px-2 py-1.5 text-center ${i < 6 ? 'text-slate-900' : 'text-slate-600'} ${cellBorder(i)}`}>{v}</td>
+                      ))}
+                    </tr>
                   ))}
-                </tr>
-              ))}
-            </tbody>
-            <tfoot>
-              <tr className="border-t-2 border-slate-300 bg-slate-100 font-bold">
-                <td className="sticky left-0 bg-slate-100 px-3 py-2">{table.totals.label}</td>
-                {table.totals.cells.map((v, i) => (
-                  <td key={i} className={`px-2 py-2 text-center ${cellBorder(i)}`}>{v}</td>
-                ))}
-              </tr>
-            </tfoot>
-          </table>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function RallyHistory({ rallies, playersById, teamNames }) {
-  let us = 0, opp = 0;
-  const items = rallies.map((r, i) => {
-    if (r.winner === 'us') us++; else opp++;
-    return { ...r, n: i + 1, us, opp };
-  }).reverse();
-
-  return (
-    <details className="rounded-xl bg-white shadow-sm ring-1 ring-slate-200">
-      <summary className="cursor-pointer select-none px-4 py-3 text-sm font-semibold text-slate-700">Rally History ({rallies.length})</summary>
-      {items.length === 0 ? (
-        <p className="px-4 pb-4 text-sm text-slate-400">No rallies committed yet.</p>
-      ) : (
-        <ol className="thin-scroll max-h-80 divide-y divide-slate-100 overflow-y-auto border-t border-slate-200">
-          {items.map(r => (
-            <li key={r.id} className="flex items-start gap-3 px-4 py-2 text-sm">
-              <span className="w-10 shrink-0 text-xs text-slate-400">#{r.n}</span>
-              <span className={`w-28 shrink-0 truncate text-xs font-semibold ${r.winner === 'us' ? 'text-emerald-600' : 'text-rose-600'}`}>
-                {r.winner === 'us' ? teamNames.us : teamNames.opp}
-              </span>
-              <span className="w-14 shrink-0 tabular-nums text-xs text-slate-500">{r.us}-{r.opp}</span>
-              <span className="min-w-0 flex-1 text-xs text-slate-600">
-                {(() => {
-                  const parts = r.actions.map(a => `${playersById[a.playerId]?.name.trim() || 'Unknown'}: ${ACTION_INFO[a.actionType].label}`);
-                  if (r.outcome && OUTCOME_LABELS[r.outcome]) parts.push(OUTCOME_LABELS[r.outcome]);
-                  return parts.length === 0 ? <em className="text-slate-400">no actions recorded</em> : parts.join(' → ');
-                })()}
-              </span>
-            </li>
-          ))}
-        </ol>
-      )}
-    </details>
-  );
-}
-
-function RosterDrawer({ open, onClose, state, status, dispatch }) {
-  useEffect(() => {
-    if (!open) return;
-    const h = e => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', h);
-    return () => window.removeEventListener('keydown', h);
-  }, [open, onClose]);
-
-  const historyIds = useMemo(() => playerIdsWithHistory(state), [state.rallies, state.currentRally]);
-  if (!open) return null;
-
-  const activeTotal = state.players.filter(p => p.active).length;
-  const input = 'rounded-md border border-slate-300 px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500';
-
-  return (
-    <div className="fixed inset-0 z-50">
-      <div className="anim-fade absolute inset-0 bg-slate-900/50" onClick={onClose} />
-      <aside role="dialog" aria-label="Roster" className="anim-slide absolute inset-y-0 right-0 flex w-full max-w-[min(36rem,100vw)] flex-col overflow-x-hidden bg-white shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
-          <div>
-            <h2 className="text-lg font-bold">Roster &amp; Lineup</h2>
-            <p className="text-xs text-slate-500">Substitutions never erase stats. Every player stays in the Stats Table.</p>
-          </div>
-          <button type="button" onClick={onClose} aria-label="Close" className="rounded-md p-2 text-slate-500 hover:bg-slate-100">✕</button>
-        </div>
-
-        <div className="thin-scroll flex-1 space-y-5 overflow-y-auto px-5 py-4">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="min-w-0 text-xs font-semibold text-slate-600">Our team name
-              <input className={`${input} mt-1 w-full`} value={state.teamNames.us}
-                onChange={e => dispatch({ type: 'SET_TEAM_NAME', side: 'us', name: e.target.value })}
-                onBlur={e => { if (!e.target.value.trim()) dispatch({ type: 'SET_TEAM_NAME', side: 'us', name: DEFAULT_TEAM_NAMES.us }); }} />
-            </label>
-            <label className="min-w-0 text-xs font-semibold text-slate-600">Opponent name
-              <input className={`${input} mt-1 w-full`} value={state.teamNames.opp}
-                onChange={e => dispatch({ type: 'SET_TEAM_NAME', side: 'opp', name: e.target.value })}
-                onBlur={e => { if (!e.target.value.trim()) dispatch({ type: 'SET_TEAM_NAME', side: 'opp', name: DEFAULT_TEAM_NAMES.opp }); }} />
-            </label>
-          </div>
-
-          <div className={`rounded-lg px-4 py-3 text-sm ring-1 ${status.valid ? 'bg-emerald-50 text-emerald-900 ring-emerald-200' : 'bg-amber-50 text-amber-900 ring-amber-200'}`}>
-            <div className="font-bold">Active Players: {status.namedCount} / {REQUIRED_ACTIVE} {status.valid ? '✓' : ''}</div>
-            <div className="text-xs">
-              {status.valid ? 'Lineup is ready. Action Grid is enabled.' :
-                activeTotal > REQUIRED_ACTIVE ? `${activeTotal - REQUIRED_ACTIVE} too many active. Bench someone.` :
-                status.unnamed ? `${status.unnamed} active slot${status.unnamed > 1 ? 's are' : ' is'} missing a name.` :
-                `Activate ${REQUIRED_ACTIVE - activeTotal} more player${REQUIRED_ACTIVE - activeTotal > 1 ? 's' : ''}.`}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-slate-300 bg-slate-100 font-bold">
+                    <td className="sticky left-0 bg-slate-100 px-3 py-2">{table.totals.label}</td>
+                    {table.totals.cells.map((v, i) => (
+                      <td key={i} className={`px-2 py-2 text-center ${cellBorder(i)}`}>{v}</td>
+                    ))}
+                  </tr>
+                </tfoot>
+              </table>
             </div>
           </div>
+        </section>
+      );
+    }
 
-          <datalist id="positions">{POSITIONS.map(p => <option key={p} value={p} />)}</datalist>
+    function RallyHistory({ rallies, playersById, teamNames }) {
+      let us = 0, opp = 0;
+      const items = rallies.map((r, i) => {
+        if (r.winner === 'us') us++; else opp++;
+        return { ...r, n: i + 1, us, opp };
+      }).reverse();
 
-          <ul className="space-y-2">
-            {state.players.map((p, i) => {
-              const locked = historyIds.has(p.id);
-              const missing = p.active && !p.name.trim();
-              return (
-                <li key={p.id} className="flex items-center gap-2">
-                  <span className="w-5 shrink-0 text-right text-xs text-slate-400">{i + 1}</span>
-                  <button
-                    type="button"
-                    aria-pressed={p.active}
-                    onClick={() => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { active: !p.active } })}
-                    className={`w-[4.5rem] shrink-0 rounded-full px-2 py-1.5 text-xs font-bold transition ${p.active ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-slate-200 text-slate-600 hover:bg-slate-300'}`}
-                  >
-                    {p.active ? 'Active' : 'Bench'}
-                  </button>
-                  <input
-                    className={`${input} min-w-0 flex-1 ${missing ? 'border-rose-400 bg-rose-50' : ''}`}
-                    placeholder="Name (required)"
-                    value={p.name}
-                    maxLength={40}
-                    onChange={e => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { name: e.target.value } })}
-                  />
-                  <input
-                    className={`${input} w-16 shrink-0 uppercase sm:w-20`}
-                    placeholder="Pos"
-                    list="positions"
-                    maxLength={4}
-                    value={p.position}
-                    onChange={e => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { position: e.target.value.toUpperCase() } })}
-                  />
-                  <button
-                    type="button"
-                    disabled={locked}
-                    title={locked ? 'Has recorded stats: bench instead of deleting' : 'Remove player'}
-                    onClick={() => dispatch({ type: 'REMOVE_PLAYER', id: p.id })}
-                    className="shrink-0 rounded-md p-2 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-slate-400"
-                  >
-                    🗑
-                  </button>
+      return (
+        <details className="rounded-xl bg-white shadow-sm ring-1 ring-slate-200">
+          <summary className="cursor-pointer select-none px-4 py-3 text-sm font-semibold text-slate-700">Rally History ({rallies.length})</summary>
+          {items.length === 0 ? (
+            <p className="px-4 pb-4 text-sm text-slate-400">No rallies committed yet.</p>
+          ) : (
+            <ol className="thin-scroll max-h-80 divide-y divide-slate-100 overflow-y-auto border-t border-slate-200">
+              {items.map(r => (
+                <li key={r.id} className="flex items-start gap-3 px-4 py-2 text-sm">
+                  <span className="w-10 shrink-0 text-xs text-slate-400">#{r.n}</span>
+                  <span className={`w-28 shrink-0 truncate text-xs font-semibold ${r.winner === 'us' ? 'text-emerald-600' : 'text-rose-600'}`}>
+                    {r.winner === 'us' ? teamNames.us : teamNames.opp}
+                  </span>
+                  <span className="w-14 shrink-0 tabular-nums text-xs text-slate-500">{r.us}-{r.opp}</span>
+                  <span className="min-w-0 flex-1 text-xs text-slate-600">
+                    {(() => {
+                      const parts = r.actions.map(a => `${playersById[a.playerId]?.name.trim() || 'Unknown'}: ${ACTION_INFO[a.actionType].label}`);
+                      if (r.outcome && OUTCOME_LABELS[r.outcome]) parts.push(OUTCOME_LABELS[r.outcome]);
+                      return parts.length === 0 ? <em className="text-slate-400">no actions recorded</em> : parts.join(' → ');
+                    })()}
+                  </span>
                 </li>
-              );
-            })}
-          </ul>
+              ))}
+            </ol>
+          )}
+        </details>
+      );
+    }
 
-          <button type="button" onClick={() => dispatch({ type: 'ADD_PLAYER' })}
-            className="w-full rounded-lg border-2 border-dashed border-slate-300 py-2 text-sm font-semibold text-slate-500 hover:border-blue-400 hover:text-blue-600">
-            + Add Player
-          </button>
-          <p className="text-xs text-slate-400">Positions: OH, MB, S, OPP, L, DS (or anything you like). Players with recorded stats can't be deleted; bench them instead.</p>
+    function RosterDrawer({ open, onClose, state, status, dispatch }) {
+      useEffect(() => {
+        if (!open) return;
+        const h = e => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('keydown', h);
+        return () => window.removeEventListener('keydown', h);
+      }, [open, onClose]);
+
+      const historyIds = useMemo(() => playerIdsWithHistory(state), [state.rallies, state.currentRally]);
+      if (!open) return null;
+
+      const activeTotal = state.players.filter(p => p.active).length;
+      const input = 'rounded-md border border-slate-300 px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500';
+
+      return (
+        <div className="fixed inset-0 z-50">
+          <div className="anim-fade absolute inset-0 bg-slate-900/50" onClick={onClose} />
+          <aside role="dialog" aria-label="Roster" className="anim-slide absolute inset-y-0 right-0 flex w-full max-w-[min(36rem,100vw)] flex-col overflow-x-hidden bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+              <div>
+                <h2 className="text-lg font-bold">Roster &amp; Lineup</h2>
+                <p className="text-xs text-slate-500">Substitutions never erase stats. Every player stays in the Stats Table.</p>
+              </div>
+              <button type="button" onClick={onClose} aria-label="Close" className="rounded-md p-2 text-slate-500 hover:bg-slate-100">✕</button>
+            </div>
+
+            <div className="thin-scroll flex-1 space-y-5 overflow-y-auto px-5 py-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="min-w-0 text-xs font-semibold text-slate-600">Our team name
+                  <input className={`${input} mt-1 w-full`} value={state.teamNames.us}
+                    onChange={e => dispatch({ type: 'SET_TEAM_NAME', side: 'us', name: e.target.value })}
+                    onBlur={e => { if (!e.target.value.trim()) dispatch({ type: 'SET_TEAM_NAME', side: 'us', name: DEFAULT_TEAM_NAMES.us }); }} />
+                </label>
+                <label className="min-w-0 text-xs font-semibold text-slate-600">Opponent name
+                  <input className={`${input} mt-1 w-full`} value={state.teamNames.opp}
+                    onChange={e => dispatch({ type: 'SET_TEAM_NAME', side: 'opp', name: e.target.value })}
+                    onBlur={e => { if (!e.target.value.trim()) dispatch({ type: 'SET_TEAM_NAME', side: 'opp', name: DEFAULT_TEAM_NAMES.opp }); }} />
+                </label>
+              </div>
+
+              <div className={`rounded-lg px-4 py-3 text-sm ring-1 ${status.valid ? 'bg-emerald-50 text-emerald-900 ring-emerald-200' : 'bg-amber-50 text-amber-900 ring-amber-200'}`}>
+                <div className="font-bold">Active Players: {status.namedCount} / {REQUIRED_ACTIVE} {status.valid ? '✓' : ''}</div>
+                <div className="text-xs">
+                  {status.valid ? 'Lineup is ready. Action Grid is enabled.' :
+                    activeTotal > REQUIRED_ACTIVE ? `${activeTotal - REQUIRED_ACTIVE} too many active. Bench someone.` :
+                      status.unnamed ? `${status.unnamed} active slot${status.unnamed > 1 ? 's are' : ' is'} missing a name.` :
+                        `Activate ${REQUIRED_ACTIVE - activeTotal} more player${REQUIRED_ACTIVE - activeTotal > 1 ? 's' : ''}.`}
+                </div>
+              </div>
+
+              <datalist id="positions">{POSITIONS.map(p => <option key={p} value={p} />)}</datalist>
+
+              <ul className="space-y-2">
+                {state.players.map((p, i) => {
+                  const locked = historyIds.has(p.id);
+                  const missing = p.active && !p.name.trim();
+                  return (
+                    <li key={p.id} className="flex items-center gap-2">
+                      <span className="w-5 shrink-0 text-right text-xs text-slate-400">{i + 1}</span>
+                      <button
+                        type="button"
+                        aria-pressed={p.active}
+                        onClick={() => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { active: !p.active } })}
+                        className={`w-[4.5rem] shrink-0 rounded-full px-2 py-1.5 text-xs font-bold transition ${p.active ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-slate-200 text-slate-600 hover:bg-slate-300'}`}
+                      >
+                        {p.active ? 'Active' : 'Bench'}
+                      </button>
+                      <input
+                        className={`${input} min-w-0 flex-1 ${missing ? 'border-rose-400 bg-rose-50' : ''}`}
+                        placeholder="Name (required)"
+                        value={p.name}
+                        maxLength={40}
+                        onChange={e => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { name: e.target.value } })}
+                      />
+                      <input
+                        className={`${input} w-16 shrink-0 uppercase sm:w-20`}
+                        placeholder="Pos"
+                        list="positions"
+                        maxLength={4}
+                        value={p.position}
+                        onChange={e => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { position: e.target.value.toUpperCase() } })}
+                      />
+                      <button
+                        type="button"
+                        disabled={locked}
+                        title={locked ? 'Has recorded stats: bench instead of deleting' : 'Remove player'}
+                        onClick={() => dispatch({ type: 'REMOVE_PLAYER', id: p.id })}
+                        className="shrink-0 rounded-md p-2 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-slate-400"
+                      >
+                        🗑
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+
+              <button type="button" onClick={() => dispatch({ type: 'ADD_PLAYER' })}
+                className="w-full rounded-lg border-2 border-dashed border-slate-300 py-2 text-sm font-semibold text-slate-500 hover:border-blue-400 hover:text-blue-600">
+                + Add Player
+              </button>
+              <p className="text-xs text-slate-400">Positions: OH, MB, S, OPP, L, DS (or anything you like). Players with recorded stats can't be deleted; bench them instead.</p>
+            </div>
+
+            <div className="border-t border-slate-200 px-5 py-3">
+              <button type="button" onClick={onClose} className="w-full rounded-lg bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">Done</button>
+            </div>
+          </aside>
         </div>
+      );
+    }
 
-        <div className="border-t border-slate-200 px-5 py-3">
-          <button type="button" onClick={onClose} className="w-full rounded-lg bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">Done</button>
+    function ResetModal({ open, onCancel, onConfirm }) {
+      const [clearRoster, setClearRoster] = useState(false);
+      useEffect(() => { if (open) setClearRoster(false); }, [open]);
+      useEffect(() => {
+        if (!open) return;
+        const h = e => { if (e.key === 'Escape') onCancel(); };
+        window.addEventListener('keydown', h);
+        return () => window.removeEventListener('keydown', h);
+      }, [open, onCancel]);
+      if (!open) return null;
+      return (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+          <div className="anim-fade absolute inset-0 bg-slate-900/60" onClick={onCancel} />
+          <div role="alertdialog" aria-label="Reset match" className="anim-pop relative w-full max-w-md rounded-xl bg-white p-6 shadow-2xl">
+            <h2 className="text-lg font-bold text-slate-900">Reset match?</h2>
+            <p className="mt-2 text-sm text-slate-600">This permanently deletes the score, rally history, queued actions and all stats. This cannot be undone.</p>
+            <label className="mt-4 flex items-center gap-2 text-sm text-slate-700">
+              <input type="checkbox" checked={clearRoster} onChange={e => setClearRoster(e.target.checked)} className="h-4 w-4 rounded border-slate-300" />
+              Also clear the roster and team names
+            </label>
+            <div className="mt-6 flex justify-end gap-2">
+              <button type="button" onClick={onCancel} className="rounded-md px-4 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-100">Cancel</button>
+              <button type="button" onClick={() => onConfirm(clearRoster)} className="rounded-md bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700">Reset Match</button>
+            </div>
+          </div>
         </div>
-      </aside>
-    </div>
-  );
-}
+      );
+    }
 
-function ResetModal({ open, onCancel, onConfirm }) {
-  const [clearRoster, setClearRoster] = useState(false);
-  useEffect(() => { if (open) setClearRoster(false); }, [open]);
-  useEffect(() => {
-    if (!open) return;
-    const h = e => { if (e.key === 'Escape') onCancel(); };
-    window.addEventListener('keydown', h);
-    return () => window.removeEventListener('keydown', h);
-  }, [open, onCancel]);
-  if (!open) return null;
-  return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
-      <div className="anim-fade absolute inset-0 bg-slate-900/60" onClick={onCancel} />
-      <div role="alertdialog" aria-label="Reset match" className="anim-pop relative w-full max-w-md rounded-xl bg-white p-6 shadow-2xl">
-        <h2 className="text-lg font-bold text-slate-900">Reset match?</h2>
-        <p className="mt-2 text-sm text-slate-600">This permanently deletes the score, rally history, queued actions and all stats. This cannot be undone.</p>
-        <label className="mt-4 flex items-center gap-2 text-sm text-slate-700">
-          <input type="checkbox" checked={clearRoster} onChange={e => setClearRoster(e.target.checked)} className="h-4 w-4 rounded border-slate-300" />
-          Also clear the roster and team names
-        </label>
-        <div className="mt-6 flex justify-end gap-2">
-          <button type="button" onClick={onCancel} className="rounded-md px-4 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-100">Cancel</button>
-          <button type="button" onClick={() => onConfirm(clearRoster)} className="rounded-md bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700">Reset Match</button>
+    function Toast({ toast }) {
+      if (!toast) return null;
+      return (
+        <div className="pointer-events-none fixed bottom-4 left-1/2 z-[70] -translate-x-1/2">
+          <div key={toast.id} className={`anim-pop rounded-lg px-4 py-2 text-sm font-medium text-white shadow-lg ${toast.tone === 'error' ? 'bg-rose-600' : 'bg-slate-900'}`}>{toast.msg}</div>
         </div>
-      </div>
-    </div>
-  );
-}
+      );
+    }
 
-function Toast({ toast }) {
-  if (!toast) return null;
-  return (
-    <div className="pointer-events-none fixed bottom-4 left-1/2 z-[70] -translate-x-1/2">
-      <div key={toast.id} className={`anim-pop rounded-lg px-4 py-2 text-sm font-medium text-white shadow-lg ${toast.tone === 'error' ? 'bg-rose-600' : 'bg-slate-900'}`}>{toast.msg}</div>
-    </div>
-  );
-}
+    /* ============================================================
+       Auth & Landing Page
+       ============================================================ */
+    function loadAuthSession() {
+      try {
+        const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.mode === 'google' && parsed.user && parsed.user.sub) {
+            return { mode: 'google', user: parsed.user, accessToken: null };
+          }
+        }
+        if (sessionStorage.getItem(GUEST_SESSION_KEY) === '1') {
+          return { mode: 'guest', user: null, accessToken: null };
+        }
+      } catch (e) {
+        console.warn('Could not load auth session.', e);
+      }
+      return { mode: 'landing', user: null, accessToken: null };
+    }
 
-/* ============================================================
-   App
-   ============================================================ */
-function App() {
-  const [state, dispatch] = useReducer(reducer, undefined, loadState);
-  const [rosterOpen, setRosterOpen] = useState(false);
-  const [resetOpen, setResetOpen] = useState(false);
-  const [toast, showToast] = useToast();
-  const headerRef = useRef(null);
-  const headerH = useElementHeight(headerRef);
+    function GoogleIcon() {
+      return (
+        <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.3h6.44a5.5 5.5 0 0 1-2.39 3.61v3h3.87c2.26-2.08 3.57-5.15 3.57-8.64Z" />
+          <path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.87-3c-1.07.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.1A12 12 0 0 0 12 24Z" />
+          <path fill="#FBBC05" d="M5.28 14.29A7.21 7.21 0 0 1 4.9 12c0-.79.14-1.56.38-2.29v-3.1H1.28A12 12 0 0 0 0 12c0 1.94.46 3.77 1.28 5.39l4-3.1Z" />
+          <path fill="#EA4335" d="M12 4.76c1.76 0 3.34.61 4.59 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.1c.95-2.84 3.6-4.95 6.72-4.95Z" />
+        </svg>
+      );
+    }
 
-  // Auto-save every state change to localStorage.
-  useEffect(() => {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
-    catch (e) { console.error('Failed to save match', e); }
-  }, [state]);
+    function LandingPage({ onGoogleLogin, onContinueGuest }) {
+      const [loading, setLoading] = useState(false);
+      const [error, setError] = useState(null);
+      const tokenClientRef = useRef(null);
 
-  const status = useMemo(() => lineupStatus(state.players), [state.players]);
-  const playersById = useMemo(() => Object.fromEntries(state.players.map(p => [p.id, p])), [state.players]);
-  const score = useMemo(() => ({
-    us: state.rallies.filter(r => r.winner === 'us').length,
-    opp: state.rallies.filter(r => r.winner === 'opp').length,
-  }), [state.rallies]);
-  // Stats depend only on committed rallies.
-  const statLines = useMemo(() => computeStats(state.rallies), [state.rallies]);
-  const table = useMemo(() => buildTable(state.players, statLines), [state.players, statLines]);
+      const handleGoogleSignIn = () => {
+        setError(null);
+        if (window.location.protocol === 'file:') {
+          setError('Google Sign-In cannot run from a file:// URL. Serve this folder over localhost (e.g. "python3 -m http.server 8000" and open http://localhost:8000), or continue as a guest.');
+          return;
+        }
+        if (!isGoogleOAuthConfigured()) {
+          setError('Google OAuth Client ID is not configured yet. Update GOOGLE_OAUTH_CONFIG.clientId in index.html, or continue as a guest.');
+          return;
+        }
+        const oauth2 = window.google?.accounts?.oauth2;
+        if (!oauth2) {
+          setError('Google Sign-In is still loading or unavailable (check your internet connection).');
+          return;
+        }
 
-  const openRoster = useCallback(() => setRosterOpen(true), []);
-  const closeRoster = useCallback(() => setRosterOpen(false), []);
-  const cancelReset = useCallback(() => setResetOpen(false), []);
+        setLoading(true);
+        try {
+          if (!tokenClientRef.current) {
+            tokenClientRef.current = oauth2.initTokenClient({
+              client_id: GOOGLE_OAUTH_CONFIG.clientId,
+              scope: GOOGLE_OAUTH_CONFIG.scopes,
+              callback: async (tokenResponse) => {
+                if (!tokenResponse || tokenResponse.error || !tokenResponse.access_token) {
+                  setLoading(false);
+                  setError(tokenResponse?.error_description || tokenResponse?.error || 'Google sign-in did not complete.');
+                  return;
+                }
+                try {
+                  const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+                    headers: { Authorization: `Bearer ${tokenResponse.access_token}` },
+                  });
+                  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                  const profile = await res.json();
+                  setLoading(false);
+                  onGoogleLogin({
+                    user: {
+                      sub: String(profile.sub || ''),
+                      name: String(profile.name || ''),
+                      email: String(profile.email || ''),
+                      picture: String(profile.picture || ''),
+                    },
+                    accessToken: tokenResponse.access_token,
+                  });
+                } catch (err) {
+                  console.error('Failed to fetch Google user profile', err);
+                  setLoading(false);
+                  setError('Signed in with Google, but could not load your profile. Please try again.');
+                }
+              },
+              error_callback: (err) => {
+                setLoading(false);
+                if (err?.type === 'popup_closed') return;
+                setError(err?.message || 'Google sign-in popup was blocked or failed to open.');
+              },
+            });
+          }
+          tokenClientRef.current.requestAccessToken({ prompt: 'select_account' });
+        } catch (err) {
+          console.error('Google OAuth init error', err);
+          setLoading(false);
+          setError('Could not start Google sign-in. Check your OAuth Client ID and Authorized JavaScript origins.');
+        }
+      };
 
-  const undoRally = () => {
-    const last = state.rallies[state.rallies.length - 1];
-    if (!last) return;
-    dispatch({ type: 'UNDO_RALLY' });
-    showToast(`Rally #${state.rallies.length} undone (point to ${last.winner === 'us' ? state.teamNames.us : state.teamNames.opp} removed)`);
-  };
+      return (
+        <div className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-slate-950 px-4 py-12 text-white">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top,rgba(16,185,129,0.18),transparent_55%),radial-gradient(circle_at_bottom_right,rgba(56,189,248,0.12),transparent_50%)]"
+          />
 
-  return (
-    <div className="min-h-screen">
-      <header ref={headerRef} className="sticky top-0 z-30 shadow-lg">
-        <VideoPanel video={state.video} onChange={patch => dispatch({ type: 'SET_VIDEO', patch })} />
-        <Scoreboard
-          teamNames={state.teamNames}
-          score={score}
-          status={status}
-          rallyNumber={state.rallies.length + 1}
-          onOpenRoster={openRoster}
-          onReset={() => setResetOpen(true)}
-        />
-        <StagingBar
-          currentRally={state.currentRally}
-          playersById={playersById}
-          rallyNumber={state.rallies.length + 1}
-          hasRallies={state.rallies.length > 0}
-          dispatch={dispatch}
-          onUndoRally={undoRally}
-        />
-      </header>
+          <main className="anim-pop relative z-10 w-full max-w-md rounded-2xl bg-white p-8 text-slate-900 shadow-2xl ring-1 ring-white/10 sm:p-10">
+            <div className="text-center">
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-900 text-3xl shadow-md">
+                🏐
+              </div>
+              <h1 className="mt-4 text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">
+                Volleyball Stat Tracker
+              </h1>
+              <p className="mt-2 text-sm text-slate-500">
+                Track rallies, player stats, and match film in real time.
+              </p>
+            </div>
 
-      <main className="mx-auto max-w-[1600px] space-y-4 p-3 sm:p-4">
-        <ActionGrid
-          status={status}
-          currentRally={state.currentRally}
-          maxHeight={`max(260px, calc(100vh - ${Math.round(headerH)}px - 2rem))`}
-          teamNames={state.teamNames}
-          dispatch={dispatch}
-          onOpenRoster={openRoster}
-          showToast={showToast}
-        />
-        <StatsSection table={table} teamNames={state.teamNames} score={score} rallyCount={state.rallies.length} showToast={showToast} />
-        <RallyHistory rallies={state.rallies} playersById={playersById} teamNames={state.teamNames} />
-        <footer className="pb-6 pt-2 text-center text-xs text-slate-400">
-          All data is stored only in this browser (localStorage). Nothing is sent to any server.
-        </footer>
-      </main>
+            <div className="mt-6 rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-left">
+              <div className="flex items-start gap-2.5">
+                <span className="mt-0.5 text-base leading-none" aria-hidden="true">☁️</span>
+                <p className="text-xs leading-relaxed text-emerald-950">
+                  <span className="font-semibold">Log in to save your games.</span>{' '}
+                  Signing in with Google is required to save games to your account. You can still try the tracker as a guest without an account.
+                </p>
+              </div>
+            </div>
 
-      <RosterDrawer open={rosterOpen} onClose={closeRoster} state={state} status={status} dispatch={dispatch} />
-      <ResetModal
-        open={resetOpen}
-        onCancel={cancelReset}
-        onConfirm={clearRoster => {
-          dispatch({ type: 'RESET', clearRoster });
-          setResetOpen(false);
-          showToast('Match reset');
-        }}
-      />
-      <Toast toast={toast} />
-    </div>
-  );
-}
+            <div className="mt-6 flex flex-col items-center">
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleGoogleSignIn}
+                className="flex w-full items-center justify-center gap-3 rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-800 shadow-sm transition hover:border-slate-400 hover:bg-slate-50 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <GoogleIcon />
+                <span>{loading ? 'Signing in with Google…' : 'Continue with Google'}</span>
+              </button>
 
-ReactDOM.createRoot(document.getElementById('root')).render(<App />);
-</script>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={onContinueGuest}
+                className="mt-4 text-sm font-medium text-slate-500 underline-offset-4 transition hover:text-slate-800 hover:underline disabled:opacity-50"
+              >
+                Continue as guest
+              </button>
+            </div>
+
+            {error && (
+              <div role="alert" className="mt-5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs leading-relaxed text-rose-800">
+                {error}
+              </div>
+            )}
+          </main>
+
+          <footer className="relative z-10 mt-6 text-center text-xs text-slate-500">
+            Guest matches stay only in this browser.
+          </footer>
+        </div>
+      );
+    }
+
+    /* ============================================================
+       App
+       ============================================================ */
+    function App() {
+      const [auth, setAuth] = useState(loadAuthSession);
+      const [state, dispatch] = useReducer(reducer, undefined, loadState);
+      const [rosterOpen, setRosterOpen] = useState(false);
+      const [resetOpen, setResetOpen] = useState(false);
+      const [toast, showToast] = useToast();
+      const headerRef = useRef(null);
+      const headerH = useElementHeight(headerRef, auth.mode);
+
+      // Auto-save every state change to localStorage.
+      useEffect(() => {
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+        catch (e) { console.error('Failed to save match', e); }
+      }, [state]);
+
+      const handleGoogleLogin = useCallback(({ user, accessToken }) => {
+        try {
+          localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ mode: 'google', user }));
+          sessionStorage.removeItem(GUEST_SESSION_KEY);
+        } catch (e) {
+          console.warn('Could not persist auth session.', e);
+        }
+        setAuth({ mode: 'google', user, accessToken });
+        showToast(`Signed in as ${user.name || user.email}`);
+      }, [showToast]);
+
+      const handleContinueGuest = useCallback(() => {
+        try { sessionStorage.setItem(GUEST_SESSION_KEY, '1'); }
+        catch (e) { console.warn('Could not persist guest session.', e); }
+        setAuth({ mode: 'guest', user: null, accessToken: null });
+      }, []);
+
+      const handleSignOut = useCallback(() => {
+        if (auth.accessToken && window.google?.accounts?.oauth2?.revoke) {
+          try { window.google.accounts.oauth2.revoke(auth.accessToken, () => { }); }
+          catch (e) { console.warn('Token revoke failed', e); }
+        }
+        try {
+          localStorage.removeItem(AUTH_STORAGE_KEY);
+          sessionStorage.removeItem(GUEST_SESSION_KEY);
+        } catch (e) {
+          console.warn('Could not clear auth session.', e);
+        }
+        setAuth({ mode: 'landing', user: null, accessToken: null });
+      }, [auth.accessToken]);
+
+      const handleGoToLogin = useCallback(() => {
+        try { sessionStorage.removeItem(GUEST_SESSION_KEY); }
+        catch (e) { console.warn('Could not clear guest session.', e); }
+        setAuth({ mode: 'landing', user: null, accessToken: null });
+      }, []);
+
+      const status = useMemo(() => lineupStatus(state.players), [state.players]);
+      const playersById = useMemo(() => Object.fromEntries(state.players.map(p => [p.id, p])), [state.players]);
+      const score = useMemo(() => ({
+        us: state.rallies.filter(r => r.winner === 'us').length,
+        opp: state.rallies.filter(r => r.winner === 'opp').length,
+      }), [state.rallies]);
+      // Stats depend only on committed rallies.
+      const statLines = useMemo(() => computeStats(state.rallies), [state.rallies]);
+      const table = useMemo(() => buildTable(state.players, statLines), [state.players, statLines]);
+
+      const openRoster = useCallback(() => setRosterOpen(true), []);
+      const closeRoster = useCallback(() => setRosterOpen(false), []);
+      const cancelReset = useCallback(() => setResetOpen(false), []);
+
+      const undoRally = () => {
+        const last = state.rallies[state.rallies.length - 1];
+        if (!last) return;
+        dispatch({ type: 'UNDO_RALLY' });
+        showToast(`Rally #${state.rallies.length} undone (point to ${last.winner === 'us' ? state.teamNames.us : state.teamNames.opp} removed)`);
+      };
+
+      if (auth.mode === 'landing') {
+        return (
+          <>
+            <LandingPage onGoogleLogin={handleGoogleLogin} onContinueGuest={handleContinueGuest} />
+            <Toast toast={toast} />
+          </>
+        );
+      }
+
+      return (
+        <div className="min-h-screen">
+          <header ref={headerRef} className="sticky top-0 z-30 shadow-lg">
+            <VideoPanel video={state.video} onChange={patch => dispatch({ type: 'SET_VIDEO', patch })} />
+            <Scoreboard
+              teamNames={state.teamNames}
+              score={score}
+              status={status}
+              rallyNumber={state.rallies.length + 1}
+              auth={auth}
+              onOpenRoster={openRoster}
+              onReset={() => setResetOpen(true)}
+              onSignOut={handleSignOut}
+              onGoToLogin={handleGoToLogin}
+            />
+            <StagingBar
+              currentRally={state.currentRally}
+              playersById={playersById}
+              rallyNumber={state.rallies.length + 1}
+              hasRallies={state.rallies.length > 0}
+              dispatch={dispatch}
+              onUndoRally={undoRally}
+            />
+          </header>
+
+          <main className="mx-auto max-w-[1600px] space-y-4 p-3 sm:p-4">
+            <ActionGrid
+              status={status}
+              currentRally={state.currentRally}
+              maxHeight={`max(260px, calc(100vh - ${Math.round(headerH)}px - 2rem))`}
+              teamNames={state.teamNames}
+              dispatch={dispatch}
+              onOpenRoster={openRoster}
+              showToast={showToast}
+            />
+            <StatsSection table={table} teamNames={state.teamNames} score={score} rallyCount={state.rallies.length} showToast={showToast} />
+            <RallyHistory rallies={state.rallies} playersById={playersById} teamNames={state.teamNames} />
+            <footer className="pb-6 pt-2 text-center text-xs text-slate-400">
+              All data is stored only in this browser (localStorage). Nothing is sent to any server.
+            </footer>
+          </main>
+
+          <RosterDrawer open={rosterOpen} onClose={closeRoster} state={state} status={status} dispatch={dispatch} />
+          <ResetModal
+            open={resetOpen}
+            onCancel={cancelReset}
+            onConfirm={clearRoster => {
+              dispatch({ type: 'RESET', clearRoster });
+              setResetOpen(false);
+              showToast('Match reset');
+            }}
+          />
+          <Toast toast={toast} />
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
 </body>
+
 </html>
