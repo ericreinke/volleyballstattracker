@@ -308,6 +308,8 @@
           if (action.clearRoster) return fresh;
           return { ...fresh, players: state.players, teamNames: { ...fresh.teamNames, us: state.teamNames.us } };
         }
+        case 'LOAD_STATE':
+          return action.state;
         default:
           return state;
       }
@@ -553,15 +555,27 @@
       );
     }
 
-    function Scoreboard({ teamNames, score, status, rallyNumber, auth, onOpenRoster, onReset, onSignOut, onGoToLogin }) {
+    function Scoreboard({ teamNames, score, status, rallyNumber, auth, onOpenRoster, onReset, onSignOut, onGoToLogin, onGoToDashboard }) {
       const isGoogle = auth.mode === 'google' && auth.user;
       return (
         <div className="bg-slate-900 text-white">
           <div className="mx-auto grid max-w-[1600px] grid-cols-1 items-center gap-2 px-3 py-2 md:grid-cols-[1fr_auto_1fr]">
-            <div className="hidden md:block">
-              <div className="text-sm font-bold tracking-tight">🏐 Volleyball Stat Tracker</div>
-              <div className="text-[11px] text-slate-400">
-                {isGoogle ? `Signed in as ${auth.user.email || auth.user.name}` : 'Guest mode — sign in to save games'}
+            <div className="flex items-center justify-between gap-3 md:justify-start">
+              {isGoogle && onGoToDashboard && (
+                <button
+                  type="button"
+                  onClick={onGoToDashboard}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-white/20 hover:text-white"
+                >
+                  <span aria-hidden="true">←</span>
+                  <span>Dashboard</span>
+                </button>
+              )}
+              <div className="hidden md:block">
+                <div className="text-sm font-bold tracking-tight">🏐 Volleyball Stat Tracker</div>
+                <div className="text-[11px] text-slate-400">
+                  {isGoogle ? `Signed in as ${auth.user.email || auth.user.name}` : 'Guest mode — sign in to save games'}
+                </div>
               </div>
             </div>
 
@@ -1404,22 +1418,385 @@
     }
 
     /* ============================================================
+       User Games Storage & Dashboard
+       ============================================================ */
+    const userGamesKey = sub => `vbst.games.v1.${sub}`;
+
+    function sanitizeMatchState(s) {
+      const d = defaultState();
+      if (!s || typeof s !== 'object') return d;
+      return {
+        teamNames: { ...d.teamNames, ...(s.teamNames || {}) },
+        players: Array.isArray(s.players)
+          ? s.players.filter(p => p && p.id).map(p => ({
+            id: String(p.id), name: String(p.name ?? ''), position: String(p.position ?? ''), active: !!p.active,
+          }))
+          : d.players,
+        rallies: Array.isArray(s.rallies)
+          ? s.rallies
+            .filter(r => r && Array.isArray(r.actions) && (r.winner === 'us' || r.winner === 'opp'))
+            .map(r => ({ id: r.id || uid(), winner: r.winner, outcome: r.outcome || null, committedAt: r.committedAt || 0, actions: r.actions.filter(isValidAction) }))
+          : [],
+        currentRally: Array.isArray(s.currentRally) ? s.currentRally.filter(isValidAction) : [],
+        video: { ...d.video, ...(s.video || {}) },
+      };
+    }
+
+    function loadUserGames(sub) {
+      if (!sub) return [];
+      try {
+        const raw = localStorage.getItem(userGamesKey(sub));
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        return parsed
+          .filter(g => g && g.id)
+          .map(g => ({
+            id: String(g.id),
+            createdAt: Number(g.createdAt) || Date.now(),
+            updatedAt: Number(g.updatedAt) || Number(g.createdAt) || Date.now(),
+            state: sanitizeMatchState(g.state),
+          }))
+          .sort((a, b) => b.updatedAt - a.updatedAt);
+      } catch (e) {
+        console.warn('Could not load saved games.', e);
+        return [];
+      }
+    }
+
+    function saveUserGames(sub, games) {
+      if (!sub) return;
+      try {
+        localStorage.setItem(userGamesKey(sub), JSON.stringify(games));
+      } catch (e) {
+        console.error('Failed to save games list', e);
+      }
+    }
+
+    function summarizeGame(game) {
+      const rallies = game.state?.rallies || [];
+      const us = rallies.filter(r => r.winner === 'us').length;
+      const opp = rallies.filter(r => r.winner === 'opp').length;
+      const lines = computeStats(rallies);
+      const total = emptyLine();
+      Object.values(lines).forEach(l => COUNT_KEYS.forEach(k => { total[k] += l[k]; }));
+      const stats = derive(total);
+      return { us, opp, rallies: rallies.length, stats };
+    }
+
+    function formatGameDate(ts) {
+      try {
+        return new Intl.DateTimeFormat(undefined, {
+          month: 'short', day: 'numeric', year: 'numeric',
+          hour: 'numeric', minute: '2-digit',
+        }).format(new Date(ts));
+      } catch {
+        return '';
+      }
+    }
+
+    function parseHashRoute() {
+      const h = (window.location.hash || '').replace(/^#/, '');
+      if (h === '/dashboard' || h.startsWith('/dashboard?')) return { page: 'dashboard', gameId: null };
+      const gameMatch = h.match(/^\/game\/([^/?#]+)/);
+      if (gameMatch) return { page: 'game', gameId: decodeURIComponent(gameMatch[1]) };
+      if (h === '/game') return { page: 'game', gameId: null };
+      return { page: 'root', gameId: null };
+    }
+
+    function setHashRoute(path) {
+      const target = '#' + path;
+      if (window.location.hash !== target) {
+        window.location.hash = target;
+      }
+    }
+
+    function GameCard({ game, onOpen, onDelete }) {
+      const [confirmDelete, setConfirmDelete] = useState(false);
+      const summary = useMemo(() => summarizeGame(game), [game]);
+      const teamNames = game.state?.teamNames || DEFAULT_TEAM_NAMES;
+      const usWinning = summary.us > summary.opp;
+      const oppWinning = summary.opp > summary.us;
+
+      return (
+        <article
+          onClick={() => onOpen(game.id)}
+          role="button"
+          tabIndex={0}
+          onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(game.id); } }}
+          className="group flex cursor-pointer flex-col justify-between rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200 transition hover:-translate-y-0.5 hover:shadow-md hover:ring-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+        >
+          <div>
+            <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+              <span>{formatGameDate(game.updatedAt || game.createdAt)}</span>
+              <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-600">
+                {summary.rallies} {summary.rallies === 1 ? 'rally' : 'rallies'}
+              </span>
+            </div>
+
+            <div className="mt-4 flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-bold text-slate-900" title={teamNames.us}>
+                  {teamNames.us}
+                </div>
+                <div className="mt-0.5 text-[11px] font-medium uppercase tracking-wider text-emerald-600">Our Team</div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2 rounded-xl bg-slate-900 px-3.5 py-2 text-white">
+                <span className={`min-w-[1.5ch] text-center text-2xl font-black tabular-nums leading-none ${usWinning ? 'text-emerald-400' : 'text-white'}`}>
+                  {summary.us}
+                </span>
+                <span className="text-sm font-light text-slate-500">:</span>
+                <span className={`min-w-[1.5ch] text-center text-2xl font-black tabular-nums leading-none ${oppWinning ? 'text-rose-400' : 'text-white'}`}>
+                  {summary.opp}
+                </span>
+              </div>
+
+              <div className="min-w-0 flex-1 text-right">
+                <div className="truncate text-sm font-bold text-slate-900" title={teamNames.opp}>
+                  {teamNames.opp}
+                </div>
+                <div className="mt-0.5 text-[11px] font-medium uppercase tracking-wider text-rose-500">Opponent</div>
+              </div>
+            </div>
+
+            <div className="mt-4 grid grid-cols-4 gap-2 rounded-xl bg-slate-50 p-2.5 text-center ring-1 ring-slate-100">
+              <div>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Kills</div>
+                <div className="mt-0.5 text-sm font-bold tabular-nums text-slate-800">{fmtInt(summary.stats.K)}</div>
+              </div>
+              <div>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Hit%</div>
+                <div className="mt-0.5 text-sm font-bold tabular-nums text-slate-800">{fmtHit(summary.stats.HIT)}</div>
+              </div>
+              <div>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Aces</div>
+                <div className="mt-0.5 text-sm font-bold tabular-nums text-slate-800">{fmtInt(summary.stats.SA)}</div>
+              </div>
+              <div>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Blocks</div>
+                <div className="mt-0.5 text-sm font-bold tabular-nums text-slate-800">{fmtInt(summary.stats.BLK)}</div>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
+            <span className="text-xs font-semibold text-emerald-700 group-hover:text-emerald-600">
+              Open game →
+            </span>
+            {confirmDelete ? (
+              <div className="flex items-center gap-1.5" onClick={e => e.stopPropagation()}>
+                <button
+                  type="button"
+                  onClick={() => onDelete(game.id)}
+                  className="rounded-md bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-700"
+                >
+                  Delete
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(false)}
+                  className="rounded-md px-2 py-1 text-[11px] font-semibold text-slate-500 hover:bg-slate-100"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                title="Delete game"
+                onClick={e => { e.stopPropagation(); setConfirmDelete(true); }}
+                className="rounded-md px-2 py-1 text-xs text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
+              >
+                Delete
+              </button>
+            )}
+          </div>
+        </article>
+      );
+    }
+
+    function DashboardPage({ user, games, onNewGame, onOpenGame, onDeleteGame, onSignOut }) {
+      return (
+        <div className="min-h-screen bg-slate-100 text-slate-900">
+          <header className="sticky top-0 z-30 bg-slate-900 text-white shadow-lg">
+            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+              <div className="flex items-center gap-3">
+                <div className="text-base font-bold tracking-tight">🏐 Volleyball Stat Tracker</div>
+                <span className="hidden rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-slate-300 sm:inline">
+                  Dashboard
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={onNewGame}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-[0.99]"
+                >
+                  <span className="text-sm leading-none" aria-hidden="true">+</span>
+                  <span>New Game</span>
+                </button>
+
+                <div className="flex items-center gap-2 rounded-full bg-white/10 py-1 pl-1.5 pr-3">
+                  {user.picture ? (
+                    <img src={user.picture} alt="" referrerPolicy="no-referrer" className="h-6 w-6 rounded-full object-cover" />
+                  ) : (
+                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-600 text-[11px] font-bold">
+                      {(user.name || user.email || '?')[0].toUpperCase()}
+                    </span>
+                  )}
+                  <span className="hidden max-w-[10rem] truncate text-xs font-medium text-slate-200 sm:inline" title={user.email || user.name}>
+                    {user.name || user.email}
+                  </span>
+                  <button type="button" onClick={onSignOut} className="text-[11px] font-semibold text-slate-300 hover:text-white">
+                    Sign out
+                  </button>
+                </div>
+              </div>
+            </div>
+          </header>
+
+          <main className="mx-auto max-w-6xl px-4 py-6 sm:py-8">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">Your Games</h1>
+                <p className="mt-1 text-sm text-slate-500">
+                  {games.length === 0
+                    ? 'Start a new game to track rallies, player stats, and match film.'
+                    : `${games.length} recorded ${games.length === 1 ? 'game' : 'games'}. Select a card to view or continue tracking.`}
+                </p>
+              </div>
+            </div>
+
+            {games.length === 0 ? (
+              <div className="mt-8 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-white px-6 py-16 text-center">
+                <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-100 text-3xl">
+                  🏐
+                </div>
+                <h2 className="mt-4 text-lg font-bold text-slate-900">No games recorded yet</h2>
+                <p className="mt-1.5 max-w-sm text-sm text-slate-500">
+                  Create your first game to set up your lineup and start tracking live stats.
+                </p>
+                <button
+                  type="button"
+                  onClick={onNewGame}
+                  className="mt-6 inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-[0.99]"
+                >
+                  <span aria-hidden="true">+</span>
+                  <span>New Game</span>
+                </button>
+              </div>
+            ) : (
+              <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {games.map(game => (
+                  <GameCard
+                    key={game.id}
+                    game={game}
+                    onOpen={onOpenGame}
+                    onDelete={onDeleteGame}
+                  />
+                ))}
+              </div>
+            )}
+          </main>
+        </div>
+      );
+    }
+
+    /* ============================================================
        App
        ============================================================ */
     function App() {
       const [auth, setAuth] = useState(loadAuthSession);
-      const [state, dispatch] = useReducer(reducer, undefined, loadState);
+      const [games, setGames] = useState(() => (
+        auth.mode === 'google' && auth.user ? loadUserGames(auth.user.sub) : []
+      ));
+      const [route, setRoute] = useState(parseHashRoute);
+      const [activeGameId, setActiveGameId] = useState(() => {
+        if (auth.mode === 'google' && auth.user) {
+          const initialRoute = parseHashRoute();
+          if (initialRoute.page === 'game' && initialRoute.gameId) {
+            const initialGames = loadUserGames(auth.user.sub);
+            if (initialGames.some(g => g.id === initialRoute.gameId)) return initialRoute.gameId;
+          }
+        }
+        return null;
+      });
+      const [state, dispatch] = useReducer(reducer, undefined, () => {
+        if (auth.mode === 'google' && auth.user) {
+          const initialRoute = parseHashRoute();
+          if (initialRoute.page === 'game' && initialRoute.gameId) {
+            const found = loadUserGames(auth.user.sub).find(g => g.id === initialRoute.gameId);
+            if (found) return found.state;
+          }
+          return defaultState();
+        }
+        return loadState();
+      });
       const [rosterOpen, setRosterOpen] = useState(false);
       const [resetOpen, setResetOpen] = useState(false);
       const [toast, showToast] = useToast();
       const headerRef = useRef(null);
-      const headerH = useElementHeight(headerRef, auth.mode);
+      const loadedGameIdRef = useRef(activeGameId);
+      const isDashboard = auth.mode === 'google' && !activeGameId;
+      const headerH = useElementHeight(headerRef, `${auth.mode}:${activeGameId || 'dashboard'}`);
 
-      // Auto-save every state change to localStorage.
+      // Keep URL hash aligned with current view on initial load / auth transitions.
       useEffect(() => {
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
-        catch (e) { console.error('Failed to save match', e); }
-      }, [state]);
+        if (auth.mode === 'landing') {
+          setHashRoute('/');
+        } else if (auth.mode === 'guest') {
+          setHashRoute('/game');
+        } else if (auth.mode === 'google') {
+          if (activeGameId) setHashRoute(`/game/${encodeURIComponent(activeGameId)}`);
+          else setHashRoute('/dashboard');
+        }
+      }, [auth.mode, activeGameId]);
+
+      // Support browser Back/Forward navigation between #/dashboard and #/game/<id>.
+      useEffect(() => {
+        const onHashChange = () => {
+          const next = parseHashRoute();
+          setRoute(next);
+          if (auth.mode !== 'google') return;
+          if (next.page === 'game' && next.gameId) {
+            const found = games.find(g => g.id === next.gameId);
+            if (found) {
+              loadedGameIdRef.current = found.id;
+              setActiveGameId(found.id);
+              dispatch({ type: 'LOAD_STATE', state: found.state });
+              return;
+            }
+          }
+          loadedGameIdRef.current = null;
+          setActiveGameId(null);
+        };
+        window.addEventListener('hashchange', onHashChange);
+        return () => window.removeEventListener('hashchange', onHashChange);
+      }, [auth.mode, games]);
+
+      // Auto-save match state: guest -> localStorage STORAGE_KEY; google -> active game record.
+      useEffect(() => {
+        if (auth.mode === 'guest') {
+          try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+          catch (e) { console.error('Failed to save match', e); }
+        } else if (auth.mode === 'google' && auth.user && activeGameId && loadedGameIdRef.current === activeGameId) {
+          setGames(prev => {
+            let changed = false;
+            const updated = prev.map(g => {
+              if (g.id !== activeGameId) return g;
+              if (g.state === state) return g;
+              changed = true;
+              return { ...g, state, updatedAt: Date.now() };
+            });
+            if (!changed) return prev;
+            const sorted = [...updated].sort((a, b) => b.updatedAt - a.updatedAt);
+            saveUserGames(auth.user.sub, sorted);
+            return sorted;
+          });
+        }
+      }, [state, auth.mode, auth.user, activeGameId]);
 
       const handleGoogleLogin = useCallback(({ user, accessToken }) => {
         try {
@@ -1428,14 +1805,23 @@
         } catch (e) {
           console.warn('Could not persist auth session.', e);
         }
+        const userGames = loadUserGames(user.sub);
+        loadedGameIdRef.current = null;
+        setGames(userGames);
+        setActiveGameId(null);
         setAuth({ mode: 'google', user, accessToken });
+        setHashRoute('/dashboard');
         showToast(`Signed in as ${user.name || user.email}`);
       }, [showToast]);
 
       const handleContinueGuest = useCallback(() => {
         try { sessionStorage.setItem(GUEST_SESSION_KEY, '1'); }
         catch (e) { console.warn('Could not persist guest session.', e); }
+        loadedGameIdRef.current = null;
+        setActiveGameId(null);
+        dispatch({ type: 'LOAD_STATE', state: loadState() });
         setAuth({ mode: 'guest', user: null, accessToken: null });
+        setHashRoute('/game');
       }, []);
 
       const handleSignOut = useCallback(() => {
@@ -1449,13 +1835,65 @@
         } catch (e) {
           console.warn('Could not clear auth session.', e);
         }
+        loadedGameIdRef.current = null;
+        setActiveGameId(null);
+        setGames([]);
         setAuth({ mode: 'landing', user: null, accessToken: null });
+        setHashRoute('/');
       }, [auth.accessToken]);
 
       const handleGoToLogin = useCallback(() => {
         try { sessionStorage.removeItem(GUEST_SESSION_KEY); }
         catch (e) { console.warn('Could not clear guest session.', e); }
+        loadedGameIdRef.current = null;
+        setActiveGameId(null);
         setAuth({ mode: 'landing', user: null, accessToken: null });
+        setHashRoute('/');
+      }, []);
+
+      const handleNewGame = useCallback(() => {
+        if (!auth.user) return;
+        const now = Date.now();
+        const freshState = defaultState();
+        const newGame = { id: uid(), createdAt: now, updatedAt: now, state: freshState };
+        setGames(prev => {
+          const next = [newGame, ...prev];
+          saveUserGames(auth.user.sub, next);
+          return next;
+        });
+        loadedGameIdRef.current = newGame.id;
+        dispatch({ type: 'LOAD_STATE', state: freshState });
+        setActiveGameId(newGame.id);
+        setHashRoute(`/game/${encodeURIComponent(newGame.id)}`);
+      }, [auth.user]);
+
+      const handleOpenGame = useCallback((gameId) => {
+        const found = games.find(g => g.id === gameId);
+        if (!found) return;
+        loadedGameIdRef.current = found.id;
+        dispatch({ type: 'LOAD_STATE', state: found.state });
+        setActiveGameId(found.id);
+        setHashRoute(`/game/${encodeURIComponent(found.id)}`);
+      }, [games]);
+
+      const handleDeleteGame = useCallback((gameId) => {
+        if (!auth.user) return;
+        setGames(prev => {
+          const next = prev.filter(g => g.id !== gameId);
+          saveUserGames(auth.user.sub, next);
+          return next;
+        });
+        if (activeGameId === gameId) {
+          loadedGameIdRef.current = null;
+          setActiveGameId(null);
+        }
+        showToast('Game deleted');
+      }, [auth.user, activeGameId, showToast]);
+
+      const handleGoToDashboard = useCallback(() => {
+        loadedGameIdRef.current = null;
+        setActiveGameId(null);
+        setHashRoute('/dashboard');
       }, []);
 
       const status = useMemo(() => lineupStatus(state.players), [state.players]);
@@ -1488,6 +1926,22 @@
         );
       }
 
+      if (isDashboard) {
+        return (
+          <>
+            <DashboardPage
+              user={auth.user}
+              games={games}
+              onNewGame={handleNewGame}
+              onOpenGame={handleOpenGame}
+              onDeleteGame={handleDeleteGame}
+              onSignOut={handleSignOut}
+            />
+            <Toast toast={toast} />
+          </>
+        );
+      }
+
       return (
         <div className="min-h-screen">
           <header ref={headerRef} className="sticky top-0 z-30 shadow-lg">
@@ -1502,6 +1956,7 @@
               onReset={() => setResetOpen(true)}
               onSignOut={handleSignOut}
               onGoToLogin={handleGoToLogin}
+              onGoToDashboard={handleGoToDashboard}
             />
             <StagingBar
               currentRally={state.currentRally}
