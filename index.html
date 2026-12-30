@@ -207,11 +207,12 @@
         key: 'in_play', label: 'In Play', endsRally: null, header: 'text-slate-600 border-slate-300 bg-slate-100/80',
         actions: [
           { type: 'SERVE_IN', label: 'Serve In', tone: 'neu' },
-          { type: 'PASS_0_IN', label: '0-pass', tone: 'neu' },
           { type: 'PASS_1', label: '1-pass', tone: 'neu' },
           { type: 'PASS_2', label: '2-pass', tone: 'neu' },
           { type: 'PASS_3', label: '3-pass', tone: 'neu' },
           { type: 'ATTACK_IN', label: 'Hit', tone: 'neu' },
+          { type: 'DIG', label: 'Dig', tone: 'neu' },
+          { type: 'BLOCK_TOUCH', label: 'Block Touch', tone: 'neu' },
         ]
       },
       {
@@ -256,8 +257,8 @@
     const EXTRA_ACTIONS = [
       { type: 'BLOCK_ASSIST', label: 'Block Assist', tone: 'pos', section: 'point_won' },
       { type: 'SERVE_IN', label: 'Serve In', tone: 'neu', section: 'legacy' },
+      { type: 'PASS_0_IN', label: '0-pass', tone: 'neu', section: 'legacy' },
       { type: 'SET_CLEAN', label: 'Clean Set', tone: 'neu', section: 'legacy' },
-      { type: 'DIG', label: 'Dig', tone: 'neu', section: 'legacy' },
     ];
 
     const ACTION_INFO = {};
@@ -346,9 +347,14 @@
 
     function reducer(state, action) {
       switch (action.type) {
-        case 'ADD_ACTION':
+        case 'ADD_ACTION': {
           if (!lineupStatus(state.players).valid) return state;
-          return { ...state, currentRally: [...state.currentRally, { playerId: action.playerId, actionType: action.actionType, timestamp: Date.now() }] };
+          const now = Date.now();
+          const added = Array.isArray(action.items)
+            ? action.items.map(it => ({ playerId: it.playerId, actionType: it.actionType, timestamp: now }))
+            : [{ playerId: action.playerId, actionType: action.actionType, timestamp: now }];
+          return { ...state, currentRally: [...state.currentRally, ...added] };
+        }
         case 'ADD_AND_END_RALLY': {
           if (!lineupStatus(state.players).valid) return state;
           const now = Date.now();
@@ -377,8 +383,17 @@
           return { ...state, rallies: state.rallies.slice(0, -1) };
         case 'ADD_PLAYER':
           return { ...state, players: [...state.players, makePlayer({ active: false })] };
-        case 'UPDATE_PLAYER':
-          return { ...state, players: state.players.map(p => (p.id === action.id ? { ...p, ...action.patch } : p)) };
+        case 'UPDATE_PLAYER': {
+          const { id: nextId, ...restPatch } = action.patch || {};
+          const canSwapId = Boolean(
+            nextId &&
+            nextId !== action.id &&
+            !playerIdsWithHistory(state).has(action.id) &&
+            !state.players.some(p => p.id === nextId)
+          );
+          const safePatch = canSwapId ? { ...restPatch, id: nextId } : restPatch;
+          return { ...state, players: state.players.map(p => (p.id === action.id ? { ...p, ...safePatch } : p)) };
+        }
         case 'REMOVE_PLAYER':
           if (playerIdsWithHistory(state).has(action.id)) return state;
           return { ...state, players: state.players.filter(p => p.id !== action.id) };
@@ -491,6 +506,27 @@
       const total = emptyLine();
       Object.values(lines).forEach(l => COUNT_KEYS.forEach(k => { total[k] += l[k]; }));
       return { rows, totals: { label: 'Team Totals', cells: formatCells(derive(total)) } };
+    }
+
+    function buildAggregateTable(setsList) {
+      const allRallies = [];
+      const playersById = new Map();
+      (setsList || []).forEach(s => {
+        (s?.state?.rallies || []).forEach(r => allRallies.push(r));
+        (s?.state?.players || []).forEach(p => {
+          if (!p || !p.id) return;
+          const existing = playersById.get(p.id);
+          if (!existing || (!existing.name.trim() && (p.name || '').trim())) {
+            playersById.set(p.id, {
+              id: String(p.id),
+              name: String(p.name || ''),
+              position: String(p.position || ''),
+              active: existing ? (existing.active || !!p.active) : !!p.active,
+            });
+          }
+        });
+      });
+      return buildTable(Array.from(playersById.values()), computeStats(allRallies));
     }
 
     /* ============================================================
@@ -786,7 +822,7 @@
                   className="inline-flex items-center gap-1.5 rounded-md bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-white/20 hover:text-white"
                 >
                   <span aria-hidden="true">←</span>
-                  <span>Dashboard</span>
+                  <span>Back</span>
                 </button>
               )}
               <div>
@@ -994,6 +1030,26 @@
 
     const STAT_BTN_SIZE = 'w-32 h-14 sm:w-36 sm:h-14 md:w-40 md:h-14 shrink-0';
 
+    const ACTION_HOTKEYS = {
+      s: 'SERVE_IN',
+      a: 'ACE',
+      '1': 'PASS_1',
+      '2': 'PASS_2',
+      '3': 'PASS_3',
+      '0': 'PASS_0',
+      h: 'ATTACK_IN',
+      d: 'DIG',
+      k: 'ATTACK_KILL',
+      b: 'BLOCK_SOLO',
+    };
+    const HOTKEY_BY_ACTION = Object.fromEntries(
+      Object.entries(ACTION_HOTKEYS).map(([k, type]) => [type, k.toUpperCase()])
+    );
+    const ACTION_BY_TYPE = {};
+    ACTION_COLUMNS.forEach(col => col.actions.forEach(a => {
+      ACTION_BY_TYPE[a.type] = { action: a, endsRally: col.endsRally };
+    }));
+
     function ActionButton({ action, disabled, awaitingPlayer, onClick, compact, overlay }) {
       const [flash, setFlash] = useState(false);
       const timer = useRef();
@@ -1010,20 +1066,29 @@
         ? 'h-8 w-full px-1.5 text-[11px] leading-tight'
         : `${STAT_BTN_SIZE} px-2 text-xs sm:text-sm leading-tight`;
       const toneCls = overlay ? overlayTone[action.tone] : TONE_BTN[action.tone];
+      const hotkey = HOTKEY_BY_ACTION[action.type];
 
       return (
         <button
           type="button"
           disabled={disabled}
+          title={hotkey ? `${action.label} (${hotkey})` : action.label}
           onClick={() => {
             onClick();
             setFlash(true);
             clearTimeout(timer.current);
             timer.current = setTimeout(() => setFlash(false), 220);
           }}
-          className={`${sizeCls} flex items-center justify-center select-none rounded-lg border text-center font-semibold transition active:scale-95 disabled:cursor-not-allowed ${awaitingPlayer ? 'disabled:opacity-50' : 'disabled:opacity-35'} ${toneCls} ${flash ? 'ring-2 ring-blue-500 ring-offset-1' : ''}`}
+          className={`${sizeCls} relative flex flex-col items-center justify-center gap-0.5 select-none rounded-lg border text-center font-semibold transition active:scale-95 disabled:cursor-not-allowed ${awaitingPlayer ? 'disabled:opacity-50' : 'disabled:opacity-35'} ${toneCls} ${flash ? 'ring-2 ring-blue-500 ring-offset-1' : ''}`}
         >
           <span className="truncate">{action.label}</span>
+          {hotkey && (
+            <kbd className={`rounded px-1 py-px font-mono text-[9px] font-bold leading-none opacity-60 ${
+              overlay ? 'bg-white/15 text-white' : 'bg-black/10 text-current'
+            }`}>
+              {hotkey}
+            </kbd>
+          )}
         </button>
       );
     }
@@ -1080,14 +1145,25 @@
       const handleActionClick = (action, endsRally) => {
         if (!valid || selectedPlayers.length === 0) return;
         if (isMultiSelect) {
-          if (action.type !== 'BLOCK_SOLO') return;
-          dispatch({
-            type: 'ADD_AND_END_RALLY',
-            items: selectedPlayers.map(p => ({ playerId: p.id, actionType: 'BLOCK_ASSIST' })),
-            winner: 'us',
-          });
-          showToast(`Point: ${teamNames.us} (Block Assist: ${selectedPlayers.map(p => p.name).join(', ')})`);
-          setSelectedPlayerIds([]);
+          if (action.type === 'BLOCK_SOLO') {
+            dispatch({
+              type: 'ADD_AND_END_RALLY',
+              items: selectedPlayers.map(p => ({ playerId: p.id, actionType: 'BLOCK_ASSIST' })),
+              winner: 'us',
+            });
+            showToast(`Point: ${teamNames.us} (Block Assist: ${selectedPlayers.map(p => p.name).join(', ')})`);
+            setSelectedPlayerIds([]);
+            return;
+          }
+          if (action.type === 'BLOCK_TOUCH') {
+            dispatch({
+              type: 'ADD_ACTION',
+              items: selectedPlayers.map(p => ({ playerId: p.id, actionType: 'BLOCK_TOUCH' })),
+            });
+            showToast(`Block Touch: ${selectedPlayers.map(p => p.name).join(', ')}`);
+            setSelectedPlayerIds([]);
+            return;
+          }
           return;
         }
         const player = selectedPlayers[0];
@@ -1106,6 +1182,23 @@
         showToast(`Point: ${oppAction.winner === 'us' ? teamNames.us : teamNames.opp} (${oppAction.label})`);
         setSelectedPlayerIds([]);
       };
+
+      useEffect(() => {
+        if (!valid || selectedPlayers.length === 0) return;
+        const onKeyDown = e => {
+          if (e.ctrlKey || e.metaKey || e.altKey) return;
+          const tag = e.target?.tagName;
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
+          const actionType = ACTION_HOTKEYS[e.key.toLowerCase()];
+          if (!actionType) return;
+          const entry = ACTION_BY_TYPE[actionType];
+          if (!entry) return;
+          e.preventDefault();
+          handleActionClick(entry.action, entry.endsRally);
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [valid, selectedPlayers, isMultiSelect, teamNames, dispatch, showToast]);
 
       // Compact Film Mode layout (used for both Side-by-Side and floating Overlay)
       if (compact) {
@@ -1221,7 +1314,7 @@
               <div className="px-0.5 text-[10px] leading-tight">
                 {isMultiSelect ? (
                   <span className="font-semibold text-emerald-500">
-                    Block Assist: {selectedPlayers.map(p => p.name).join(', ')} — tap Block
+                    Multi: {selectedPlayers.map(p => p.name).join(', ')} — tap Block or Block Touch
                   </span>
                 ) : selectedPlayers.length === 1 ? (
                   <span className={overlay ? 'font-semibold text-sky-300' : 'font-semibold text-blue-700'}>
@@ -1242,7 +1335,7 @@
                   </div>
                   <div className={`grid gap-1 ${col.actions.length === 4 ? 'grid-cols-2' : 'grid-cols-3'}`}>
                     {col.actions.map(a => {
-                      const isDisabled = !valid || selectedPlayers.length === 0 || (isMultiSelect && a.type !== 'BLOCK_SOLO');
+                      const isDisabled = !valid || selectedPlayers.length === 0 || (isMultiSelect && a.type !== 'BLOCK_SOLO' && a.type !== 'BLOCK_TOUCH');
                       return (
                         <ActionButton
                           key={a.type}
@@ -1356,7 +1449,7 @@
                     <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">2. Actions</span>
                     {isMultiSelect ? (
                       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
-                        Block Assist for {selectedPlayers.map(p => p.name).join(', ')} — click Block
+                        {selectedPlayers.map(p => p.name).join(', ')} — click Block or Block Touch
                       </span>
                     ) : selectedPlayers.length === 1 ? (
                       <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-semibold text-blue-800">
@@ -1364,7 +1457,7 @@
                         {selectedPlayers[0].position ? ` (${selectedPlayers[0].position})` : ''}
                       </span>
                     ) : (
-                      <span className="text-xs text-slate-400">Select a player on the left (or multiple for Block Assist)</span>
+                      <span className="text-xs text-slate-400">Select a player on the left (or multiple for Block / Block Touch)</span>
                     )}
                   </div>
                   <div className="flex items-start gap-3">
@@ -1374,7 +1467,7 @@
                           {col.label}
                         </div>
                         {col.actions.map(a => {
-                          const isDisabled = !valid || selectedPlayers.length === 0 || (isMultiSelect && a.type !== 'BLOCK_SOLO');
+                          const isDisabled = !valid || selectedPlayers.length === 0 || (isMultiSelect && a.type !== 'BLOCK_SOLO' && a.type !== 'BLOCK_TOUCH');
                           return (
                             <ActionButton
                               key={a.type}
@@ -1621,10 +1714,115 @@
       );
     }
 
-    function RosterFields({ state, status, dispatch }) {
+    function PlayerNameInput({ value, missing, inputClass, suggestions, onChange, onSelect, inputRef }) {
+      const [open, setOpen] = useState(false);
+      const [activeIdx, setActiveIdx] = useState(-1);
+      const filtered = useMemo(() => {
+        const q = value.trim().toLowerCase();
+        if (!q) return suggestions;
+        return suggestions.filter(pp => pp.name.toLowerCase().includes(q));
+      }, [value, suggestions]);
+      const showMenu = open && filtered.length > 0;
+
+      useEffect(() => {
+        setActiveIdx(-1);
+      }, [value, open]);
+
+      const handleKeyDown = e => {
+        if (!showMenu) return;
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setActiveIdx(prev => (prev + 1) % filtered.length);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setActiveIdx(prev => (prev <= 0 ? filtered.length - 1 : prev - 1));
+        } else if (e.key === 'Enter' && activeIdx >= 0 && filtered[activeIdx]) {
+          e.preventDefault();
+          onSelect(filtered[activeIdx]);
+          setOpen(false);
+        } else if (e.key === 'Escape') {
+          setOpen(false);
+        }
+      };
+
+      return (
+        <div className="relative min-w-0 flex-1">
+          <input
+            ref={inputRef}
+            className={`${inputClass} w-full ${missing ? 'border-rose-400 bg-rose-50' : ''}`}
+            placeholder="Name (required)"
+            autoComplete="off"
+            value={value}
+            maxLength={40}
+            onFocus={() => setOpen(true)}
+            onBlur={() => setOpen(false)}
+            onKeyDown={handleKeyDown}
+            onChange={e => {
+              onChange(e.target.value);
+              setOpen(true);
+            }}
+          />
+          {showMenu && (
+            <ul
+              role="listbox"
+              aria-label="Previous players"
+              className="thin-scroll absolute left-0 right-0 top-full z-30 mt-1 max-h-48 overflow-y-auto rounded-lg bg-white py-1 shadow-lg ring-1 ring-slate-200"
+            >
+              {filtered.map((pp, idx) => (
+                <li
+                  key={pp.id || pp.name.toLowerCase()}
+                  role="option"
+                  aria-selected={idx === activeIdx}
+                  onMouseDown={e => {
+                    e.preventDefault();
+                    onSelect(pp);
+                    setOpen(false);
+                  }}
+                  onMouseEnter={() => setActiveIdx(idx)}
+                  className={`flex cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-sm transition ${
+                    idx === activeIdx
+                      ? 'bg-emerald-50 text-emerald-900'
+                      : 'text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <span className="truncate font-medium">{pp.name}</span>
+                  {pp.position && (
+                    <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      {pp.position}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      );
+    }
+
+    function RosterFields({ state, status, dispatch, previousPlayers = [] }) {
       const historyIds = useMemo(() => playerIdsWithHistory(state), [state.rallies, state.currentRally]);
       const activeTotal = state.players.filter(p => p.active).length;
       const input = 'rounded-md border border-slate-300 px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500';
+      const prevByName = useMemo(() => {
+        const m = new Map();
+        previousPlayers.forEach(pp => {
+          if (pp?.name) m.set(pp.name.trim().toLowerCase(), pp);
+        });
+        return m;
+      }, [previousPlayers]);
+      const usedNames = useMemo(
+        () => new Set(state.players.map(p => p.name.trim().toLowerCase()).filter(Boolean)),
+        [state.players]
+      );
+      const nameInputRefs = useRef([]);
+      const pendingFocusIdxRef = useRef(null);
+      useEffect(() => {
+        const idx = pendingFocusIdxRef.current;
+        if (idx !== null) {
+          pendingFocusIdxRef.current = null;
+          nameInputRefs.current[idx]?.focus();
+        }
+      }, [state.players]);
 
       return (
         <div className="space-y-5">
@@ -1667,12 +1865,43 @@
                   >
                     {p.active ? 'Active' : 'Bench'}
                   </button>
-                  <input
-                    className={`${input} min-w-0 flex-1 ${missing ? 'border-rose-400 bg-rose-50' : ''}`}
-                    placeholder="Name (required)"
+                  <PlayerNameInput
+                    inputRef={el => { nameInputRefs.current[i] = el; }}
+                    inputClass={input}
+                    missing={missing}
                     value={p.name}
-                    maxLength={40}
-                    onChange={e => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { name: e.target.value } })}
+                    suggestions={previousPlayers.filter(pp => pp?.name && !usedNames.has(pp.name.trim().toLowerCase()))}
+                    onChange={val => {
+                      const match = prevByName.get(val.trim().toLowerCase());
+                      const patch = { name: val };
+                      if (match) {
+                        if (match.position && !p.position.trim()) patch.position = match.position;
+                        if (
+                          !locked &&
+                          match.id &&
+                          match.id !== p.id &&
+                          !state.players.some(other => other.id === match.id)
+                        ) {
+                          patch.id = match.id;
+                          pendingFocusIdxRef.current = i;
+                        }
+                      }
+                      dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch });
+                    }}
+                    onSelect={pp => {
+                      const patch = { name: pp.name };
+                      if (pp.position && !p.position.trim()) patch.position = pp.position;
+                      if (
+                        !locked &&
+                        pp.id &&
+                        pp.id !== p.id &&
+                        !state.players.some(other => other.id === pp.id)
+                      ) {
+                        patch.id = pp.id;
+                        pendingFocusIdxRef.current = i;
+                      }
+                      dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch });
+                    }}
                   />
                   <input
                     className={`${input} w-16 shrink-0 uppercase sm:w-20`}
@@ -1705,7 +1934,7 @@
       );
     }
 
-    function RosterSetupView({ state, status, dispatch, onStartMatch }) {
+    function RosterSetupView({ state, status, dispatch, previousPlayers = [], onStartMatch }) {
       const hasRallies = state.rallies.length > 0;
       return (
         <section aria-label="Roster setup" className="mx-auto max-w-2xl py-4 sm:py-6">
@@ -1720,7 +1949,7 @@
             </div>
 
             <div className="mt-5">
-              <RosterFields state={state} status={status} dispatch={dispatch} />
+              <RosterFields state={state} status={status} dispatch={dispatch} previousPlayers={previousPlayers} />
             </div>
 
             <div className="mt-6 border-t border-slate-200 pt-4">
@@ -1740,7 +1969,7 @@
       );
     }
 
-    function RosterDrawer({ open, onClose, state, status, dispatch }) {
+    function RosterDrawer({ open, onClose, state, status, dispatch, previousPlayers = [] }) {
       useEffect(() => {
         if (!open) return;
         const h = e => { if (e.key === 'Escape') onClose(); };
@@ -1763,7 +1992,7 @@
             </div>
 
             <div className="thin-scroll flex-1 overflow-y-auto px-5 py-4">
-              <RosterFields state={state} status={status} dispatch={dispatch} />
+              <RosterFields state={state} status={status} dispatch={dispatch} previousPlayers={previousPlayers} />
             </div>
 
             <div className="border-t border-slate-200 px-5 py-3">
@@ -2431,6 +2660,8 @@
       const isGameItem = itemKind === 'game';
       const useTwoStep = !isTourn && Array.isArray(tournaments);
       const itemLabel = selectedCount === 1 ? (isGameItem ? 'game' : 'set') : (isGameItem ? 'games' : 'sets');
+      const hasExisting = existingItems.length > 0;
+      const [tab, setTab] = useState(hasExisting ? 'existing' : 'new'); // 'existing' | 'new'
       const [name, setName] = useState('');
       const [date, setDate] = useState('');
       const [selectedTournFilter, setSelectedTournFilter] = useState('');
@@ -2447,16 +2678,23 @@
         setSelectedId('');
       };
 
-      const handleCreate = (e) => {
+      const isCreating = tab === 'new';
+      const canSubmit = isCreating ? Boolean(name.trim()) : Boolean(selectedId);
+
+      const handleSubmit = (e) => {
         e.preventDefault();
-        const trimmed = name.trim();
-        if (!trimmed) return;
-        onConfirmNew({ name: trimmed, date: date.trim() });
+        if (isCreating) {
+          const trimmed = name.trim();
+          if (!trimmed) return;
+          onConfirmNew({ name: trimmed, date: date.trim() });
+        } else if (selectedId) {
+          onConfirmExisting(selectedId);
+        }
       };
 
       return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs" onClick={onClose}>
-          <div className="anim-pop w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl" onClick={e => e.stopPropagation()}>
+          <form onSubmit={handleSubmit} className="anim-pop w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl" onClick={e => e.stopPropagation()}>
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 className="text-lg font-bold text-slate-900">
@@ -2471,10 +2709,37 @@
               </button>
             </div>
 
-            {existingItems.length > 0 && (
-              <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+            {hasExisting && (
+              <div className="mt-4 inline-flex w-full rounded-xl bg-slate-100 p-1" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!isCreating}
+                  onClick={() => setTab('existing')}
+                  className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    !isCreating ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  Select existing
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isCreating}
+                  onClick={() => setTab('new')}
+                  className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    isCreating ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  Create new
+                </button>
+              </div>
+            )}
+
+            {!isCreating ? (
+              <div className="mt-4 space-y-2.5">
                 {useTwoStep ? (
-                  <div className="space-y-2.5">
+                  <>
                     <div>
                       <label className="text-xs font-semibold text-slate-700">Tournament</label>
                       <select
@@ -2490,106 +2755,87 @@
                     </div>
                     <div>
                       <label className="text-xs font-semibold text-slate-700">Game</label>
-                      <div className="mt-1 flex gap-2">
-                        <select
-                          value={selectedId}
-                          disabled={filteredGames.length === 0}
-                          onChange={e => setSelectedId(e.target.value)}
-                          className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
-                        >
-                          {filteredGames.length === 0 ? (
-                            <option value="">No ungrouped games</option>
-                          ) : (
-                            <>
-                              <option value="">Select a game…</option>
-                              {filteredGames.map(it => (
-                                <option key={it.id} value={it.id}>{it.name || 'Untitled'}</option>
-                              ))}
-                            </>
-                          )}
-                        </select>
-                        <button
-                          type="button"
-                          disabled={!selectedId}
-                          onClick={() => onConfirmExisting(selectedId)}
-                          className="shrink-0 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
-                        >
-                          Move
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <label className="text-xs font-semibold text-slate-700">
-                      Add to existing {isTourn ? 'tournament' : 'game'}
-                    </label>
-                    <div className="mt-2 flex gap-2">
                       <select
                         value={selectedId}
+                        disabled={filteredGames.length === 0}
                         onChange={e => setSelectedId(e.target.value)}
-                        className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
                       >
-                        <option value="">Select {isTourn ? 'a tournament' : 'a game'}…</option>
-                        {existingItems.map(it => (
-                          <option key={it.id} value={it.id}>{it.name || 'Untitled'}</option>
-                        ))}
+                        {filteredGames.length === 0 ? (
+                          <option value="">No ungrouped games</option>
+                        ) : (
+                          <>
+                            <option value="">Select a game…</option>
+                            {filteredGames.map(it => (
+                              <option key={it.id} value={it.id}>{it.name || 'Untitled'}</option>
+                            ))}
+                          </>
+                        )}
                       </select>
-                      <button
-                        type="button"
-                        disabled={!selectedId}
-                        onClick={() => onConfirmExisting(selectedId)}
-                        className="shrink-0 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
-                      >
-                        Move
-                      </button>
                     </div>
                   </>
+                ) : (
+                  <div>
+                    <label className="text-xs font-semibold text-slate-700">
+                      Existing {isTourn ? 'tournament' : 'game'}
+                    </label>
+                    <select
+                      value={selectedId}
+                      onChange={e => setSelectedId(e.target.value)}
+                      className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                    >
+                      <option value="">Select {isTourn ? 'a tournament' : 'a game'}…</option>
+                      {existingItems.map(it => (
+                        <option key={it.id} value={it.id}>{it.name || 'Untitled'}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="mt-4 space-y-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-700">
+                    New {isTourn ? 'tournament' : 'game'} name
+                  </label>
+                  <input
+                    type="text"
+                    autoFocus
+                    value={name}
+                    onChange={e => setName(e.target.value)}
+                    placeholder={isTourn ? 'e.g. Spring Open 2026' : 'e.g. vs. East High'}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  />
+                </div>
+                {isTourn && (
+                  <div>
+                    <label className="text-xs font-semibold text-slate-700">Date (optional)</label>
+                    <input
+                      type="date"
+                      value={date}
+                      onChange={e => setDate(e.target.value)}
+                      className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                    />
+                  </div>
                 )}
               </div>
             )}
 
-            <form onSubmit={handleCreate} className="mt-4 space-y-3">
-              <div>
-                <label className="text-xs font-semibold text-slate-700">
-                  Or create new {isTourn ? 'tournament' : 'game'}
-                </label>
-                <input
-                  type="text"
-                  autoFocus
-                  value={name}
-                  onChange={e => setName(e.target.value)}
-                  placeholder={isTourn ? 'e.g. Spring Open 2026' : 'e.g. vs. East High'}
-                  className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
-                />
-              </div>
-              {isTourn && (
-                <div>
-                  <label className="text-xs font-semibold text-slate-700">Date (optional)</label>
-                  <input
-                    type="date"
-                    value={date}
-                    onChange={e => setDate(e.target.value)}
-                    className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
-                  />
-                </div>
-              )}
-              <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={onClose} className="rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100">
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={!name.trim()}
-                  className={`rounded-lg px-4 py-2 text-xs font-semibold text-white shadow-sm disabled:opacity-40 ${
-                    isTourn ? 'bg-amber-600 hover:bg-amber-500' : 'bg-sky-600 hover:bg-sky-500'
-                  }`}
-                >
-                  Create & Add
-                </button>
-              </div>
-            </form>
-          </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button type="button" onClick={onClose} className="rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!canSubmit}
+                className={`rounded-lg px-4 py-2 text-xs font-semibold text-white shadow-sm disabled:opacity-40 ${
+                  isTourn ? 'bg-amber-600 hover:bg-amber-500' : 'bg-sky-600 hover:bg-sky-500'
+                }`}
+              >
+                {isCreating ? 'Create & Add' : 'Add'}
+              </button>
+            </div>
+          </form>
         </div>
       );
     }
@@ -2676,6 +2922,71 @@
       );
     }
 
+    function InlineStatsChart({ sets, title, emptyText = 'No stats recorded yet' }) {
+      const table = useMemo(() => buildAggregateTable(sets), [sets]);
+      const cellBorder = i => (i === 5 || i === 7 || i === 9 || i === 11 ? 'border-r border-slate-200' : '');
+      const hasRows = table.rows.length > 0;
+
+      return (
+        <div className="flex h-full flex-col overflow-hidden rounded-xl bg-slate-50/70 ring-1 ring-slate-200/80">
+          {title && (
+            <div className="flex items-center justify-between border-b border-slate-200/80 bg-white/80 px-3 py-1.5">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">{title}</span>
+              <span className="text-[10px] font-medium text-slate-400">
+                {sets.length} {sets.length === 1 ? 'set' : 'sets'}
+              </span>
+            </div>
+          )}
+          {!hasRows ? (
+            <div className="flex flex-1 items-center justify-center px-4 py-8 text-xs text-slate-400">
+              {emptyText}
+            </div>
+          ) : (
+            <div className="thin-scroll flex-1 overflow-x-auto">
+              <table className="w-full min-w-[680px] border-collapse text-[11px] tabular-nums">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-100/90 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    <th className="sticky left-0 z-10 border-r border-slate-200 bg-slate-100 px-2.5 py-1.5 text-left">Player</th>
+                    {COLUMNS.map((c, i) => (
+                      <th key={c.key} title={c.title} className={`whitespace-nowrap px-1.5 py-1.5 text-center ${cellBorder(i)}`}>
+                        {c.label}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {table.rows.map(r => (
+                    <tr key={r.id} className="hover:bg-slate-50/80">
+                      <td className="sticky left-0 z-10 max-w-[9rem] truncate border-r border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-800" title={r.label}>
+                        {r.label}
+                      </td>
+                      {r.cells.map((v, i) => (
+                        <td key={i} className={`px-1.5 py-1 text-center ${i < 6 ? 'text-slate-900' : 'text-slate-500'} ${cellBorder(i)}`}>
+                          {v}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t border-slate-300 bg-slate-100/80 font-bold text-slate-900">
+                    <td className="sticky left-0 z-10 border-r border-slate-200 bg-slate-100 px-2.5 py-1.5 text-left">
+                      {table.totals.label}
+                    </td>
+                    {table.totals.cells.map((v, i) => (
+                      <td key={i} className={`px-1.5 py-1.5 text-center ${cellBorder(i)}`}>
+                        {v}
+                      </td>
+                    ))}
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          )}
+        </div>
+      );
+    }
+
     function DashboardPage({
       user,
       sets,
@@ -2697,6 +3008,7 @@
       onSignOut,
     }) {
       const [filter, setFilter] = useState('all'); // 'all' | 'sets' | 'games' | 'tournaments'
+      const [tournView, setTournView] = useState('games'); // 'games' | 'sets'
       const [selectedKeys, setSelectedKeys] = useState(() => new Set());
       const [groupModal, setGroupModal] = useState(null); // null | 'game' | 'tournament'
       const [createModal, setCreateModal] = useState(null); // null | 'game' | 'tournament'
@@ -2949,6 +3261,7 @@
 
       const handleOpenFolder = (kind, id) => {
         clearSelection();
+        setTournView('games');
         setOpenFolder({ kind, id });
       };
 
@@ -2974,7 +3287,7 @@
       return (
         <div className="min-h-screen bg-slate-100 text-slate-900">
           <header className="sticky top-0 z-30 bg-slate-900 text-white shadow-lg">
-            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-3">
               <div className="flex items-center gap-3">
                 <div className="text-base font-bold tracking-tight">🏐 Volleyball Stat Tracker</div>
                 <span className="hidden rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-slate-300 sm:inline">
@@ -3105,7 +3418,7 @@
             </div>
           </header>
 
-          <main className="mx-auto max-w-6xl px-4 py-6 sm:py-8">
+          <main className="mx-auto max-w-[1440px] px-4 py-6 sm:py-8">
             {activeFolder ? (
               <div>
                 <button
@@ -3113,9 +3426,7 @@
                   onClick={handleBackFromFolder}
                   className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold text-slate-600 transition hover:bg-slate-200/70 hover:text-slate-900"
                 >
-                  {activeFolder.kind === 'game' && activeFolder.item.tournamentId
-                    ? `← Back to ${tournaments.find(t => t.id === activeFolder.item.tournamentId)?.name || 'Tournament'}`
-                    : '← Back to Dashboard'}
+                  ← Back
                 </button>
                 <div className="mt-3 flex flex-wrap items-center gap-3">
                   <span className="text-3xl" aria-hidden="true">
@@ -3132,70 +3443,218 @@
                   </div>
                 </div>
 
-                {activeFolder.kind === 'tournament' && activeFolder.games.length > 0 && (
+                <details className="group mt-5 rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-200">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs font-bold uppercase tracking-wider text-slate-600 select-none hover:bg-slate-50">
+                    <span>
+                      {activeFolder.kind === 'tournament' ? 'Tournament Aggregate Stats' : 'Game Aggregate Stats'}
+                    </span>
+                    <span className="text-[11px] font-semibold normal-case tracking-normal text-slate-400">
+                      <span className="group-open:hidden">Show ▾</span>
+                      <span className="hidden group-open:inline">Hide ▴</span>
+                    </span>
+                  </summary>
+                  <div className="mt-2">
+                    <InlineStatsChart
+                      sets={
+                        activeFolder.kind === 'tournament'
+                          ? (() => {
+                              const tGameIds = new Set(activeFolder.games.map(g => g.id));
+                              return sets.filter(s => s.tournamentId === activeFolder.item.id || (s.gameId && tGameIds.has(s.gameId)));
+                            })()
+                          : activeFolder.sets
+                      }
+                      emptyText={`No stats recorded in this ${activeFolder.kind} yet`}
+                    />
+                  </div>
+                </details>
+
+                {activeFolder.kind === 'tournament' && (() => {
+                  const tGameIds = new Set(activeFolder.games.map(g => g.id));
+                  const allTournSets = sets.filter(s => s.tournamentId === activeFolder.item.id || (s.gameId && tGameIds.has(s.gameId)));
+                  return (
+                    <>
+                      <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
+                        <div className="inline-flex rounded-xl bg-white p-1 shadow-sm ring-1 ring-slate-200" role="tablist" aria-label="Tournament view">
+                          {[
+                            { key: 'games', label: 'Games', count: activeFolder.games.length },
+                            { key: 'sets', label: 'Sets', count: allTournSets.length },
+                          ].map(btn => {
+                            const active = tournView === btn.key;
+                            return (
+                              <button
+                                key={btn.key}
+                                type="button"
+                                role="tab"
+                                aria-selected={active}
+                                onClick={() => setTournView(btn.key)}
+                                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                                  active
+                                    ? 'bg-slate-900 text-white shadow-xs'
+                                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                                }`}
+                              >
+                                <span>{btn.label}</span>
+                                <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                                  active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'
+                                }`}>
+                                  {btn.count}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {tournView === 'games' ? (
+                        <>
+                          {activeFolder.games.length > 0 && (
+                            <div className="mt-4">
+                              <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-500">Games</h2>
+                              <div className="flex flex-col gap-4">
+                                {activeFolder.games.map(g => {
+                                  const gSets = sets.filter(s => s.gameId === g.id);
+                                  return (
+                                    <div key={`g-${g.id}`} className="flex flex-col gap-3 rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-200 lg:flex-row lg:items-stretch">
+                                      <div className="w-full shrink-0 lg:w-[21rem]">
+                                        <FolderCard
+                                          kind="game"
+                                          item={g}
+                                          sets={gSets}
+                                          selected={selectedKeys.has(`game:${g.id}`)}
+                                          onToggleSelect={id => toggleSelect('game', id)}
+                                          onOpen={handleOpenFolder}
+                                          draggable={true}
+                                          isDragging={dragItem?.kind === 'game' && dragItem.ids.includes(g.id)}
+                                          onDragStart={e => startDrag('game', g.id, e)}
+                                          onDragEnd={endDrag}
+                                          isDropTarget={dropTargetKey === `game:${g.id}`}
+                                          onDragOver={e => handleFolderDragOver('game', g, e)}
+                                          onDragLeave={e => handleFolderDragLeave('game', g, e)}
+                                          onDrop={e => handleFolderDrop('game', g, e)}
+                                        />
+                                      </div>
+                                      <div className="min-w-0 flex-1">
+                                        <InlineStatsChart sets={gSets} title="Game Aggregate Stats" emptyText="No sets with stats in this game yet" />
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="mt-6">
+                            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                                Ungrouped Sets in Tournament
+                              </h2>
+                              {activeFolder.sets.length > 0 && (
+                                <span className="text-xs text-slate-400">
+                                  Check sets below to group them into a Game (e.g. Semifinals)
+                                </span>
+                              )}
+                            </div>
+                            {activeFolder.sets.length === 0 ? (
+                              <div className="rounded-2xl border-2 border-dashed border-slate-300 bg-white px-6 py-12 text-center text-sm text-slate-500">
+                                {activeFolder.games.length > 0
+                                  ? 'All sets in this tournament are grouped into games above.'
+                                  : 'No sets inside this tournament yet. Select sets on the dashboard to add them here.'}
+                              </div>
+                            ) : (
+                              <div className="flex flex-col gap-4">
+                                {activeFolder.sets.map(s => (
+                                  <div key={s.id} className="flex flex-col gap-3 rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-200 lg:flex-row lg:items-stretch">
+                                    <div className="w-full shrink-0 lg:w-[21rem]">
+                                      <GameCard
+                                        game={s}
+                                        selected={selectedKeys.has(`set:${s.id}`)}
+                                        onToggleSelect={id => toggleSelect('set', id)}
+                                        onOpen={onOpenGame}
+                                        draggable={true}
+                                        isDragging={dragItem?.kind === 'set' && dragItem.ids.includes(s.id)}
+                                        onDragStart={e => startDrag('set', s.id, e)}
+                                        onDragEnd={endDrag}
+                                      />
+                                    </div>
+                                    <div className="min-w-0 flex-1">
+                                      <InlineStatsChart sets={[s]} title="Set Stats" emptyText="No stats recorded for this set yet" />
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="mt-4">
+                          {allTournSets.length === 0 ? (
+                            <div className="rounded-2xl border-2 border-dashed border-slate-300 bg-white px-6 py-12 text-center text-sm text-slate-500">
+                              No sets in this tournament yet.
+                            </div>
+                          ) : (
+                            <div className="flex flex-col gap-4">
+                              {allTournSets.map(s => {
+                                const parentGame = s.gameId ? gamesById.get(s.gameId) : null;
+                                return (
+                                  <div key={s.id} className="flex flex-col gap-3 rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-200 lg:flex-row lg:items-stretch">
+                                    <div className="w-full shrink-0 lg:w-[21rem]">
+                                      <GameCard
+                                        game={s}
+                                        selected={selectedKeys.has(`set:${s.id}`)}
+                                        onToggleSelect={id => toggleSelect('set', id)}
+                                        onOpen={onOpenGame}
+                                        contextLabel={parentGame?.name || ''}
+                                        draggable={true}
+                                        isDragging={dragItem?.kind === 'set' && dragItem.ids.includes(s.id)}
+                                        onDragStart={e => startDrag('set', s.id, e)}
+                                        onDragEnd={endDrag}
+                                      />
+                                    </div>
+                                    <div className="min-w-0 flex-1">
+                                      <InlineStatsChart sets={[s]} title="Set Stats" emptyText="No stats recorded for this set yet" />
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+
+                {activeFolder.kind === 'game' && (
                   <div className="mt-6">
-                    <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-500">Games</h2>
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                      {activeFolder.games.map(g => (
-                        <FolderCard
-                          key={`g-${g.id}`}
-                          kind="game"
-                          item={g}
-                          sets={sets.filter(s => s.gameId === g.id)}
-                          selected={selectedKeys.has(`game:${g.id}`)}
-                          onToggleSelect={id => toggleSelect('game', id)}
-                          onOpen={handleOpenFolder}
-                          draggable={true}
-                          isDragging={dragItem?.kind === 'game' && dragItem.ids.includes(g.id)}
-                          onDragStart={e => startDrag('game', g.id, e)}
-                          onDragEnd={endDrag}
-                          isDropTarget={dropTargetKey === `game:${g.id}`}
-                          onDragOver={e => handleFolderDragOver('game', g, e)}
-                          onDragLeave={e => handleFolderDragLeave('game', g, e)}
-                          onDrop={e => handleFolderDrop('game', g, e)}
-                        />
-                      ))}
-                    </div>
+                    {activeFolder.sets.length === 0 ? (
+                      <div className="rounded-2xl border-2 border-dashed border-slate-300 bg-white px-6 py-12 text-center text-sm text-slate-500">
+                        No sets inside this game yet. Select sets on the dashboard to add them here.
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-4">
+                        {activeFolder.sets.map(s => (
+                          <div key={s.id} className="flex flex-col gap-3 rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-200 lg:flex-row lg:items-stretch">
+                            <div className="w-full shrink-0 lg:w-[21rem]">
+                              <GameCard
+                                game={s}
+                                selected={selectedKeys.has(`set:${s.id}`)}
+                                onToggleSelect={id => toggleSelect('set', id)}
+                                onOpen={onOpenGame}
+                                draggable={true}
+                                isDragging={dragItem?.kind === 'set' && dragItem.ids.includes(s.id)}
+                                onDragStart={e => startDrag('set', s.id, e)}
+                                onDragEnd={endDrag}
+                              />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <InlineStatsChart sets={[s]} title="Set Stats" emptyText="No stats recorded for this set yet" />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
-
-                <div className="mt-6">
-                  {activeFolder.kind === 'tournament' && (
-                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                      <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                        Ungrouped Sets in Tournament
-                      </h2>
-                      {activeFolder.sets.length > 0 && (
-                        <span className="text-xs text-slate-400">
-                          Check sets below to group them into a Game (e.g. Semifinals)
-                        </span>
-                      )}
-                    </div>
-                  )}
-                  {activeFolder.sets.length === 0 ? (
-                    <div className="rounded-2xl border-2 border-dashed border-slate-300 bg-white px-6 py-12 text-center text-sm text-slate-500">
-                      {activeFolder.kind === 'tournament' && activeFolder.games.length > 0
-                        ? 'All sets in this tournament are grouped into games above.'
-                        : `No sets inside this ${activeFolder.kind} yet. Select sets on the dashboard to add them here.`}
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                      {activeFolder.sets.map(s => (
-                        <GameCard
-                          key={s.id}
-                          game={s}
-                          selected={selectedKeys.has(`set:${s.id}`)}
-                          onToggleSelect={id => toggleSelect('set', id)}
-                          onOpen={onOpenGame}
-                          draggable={true}
-                          isDragging={dragItem?.kind === 'set' && dragItem.ids.includes(s.id)}
-                          onDragStart={e => startDrag('set', s.id, e)}
-                          onDragEnd={endDrag}
-                        />
-                      ))}
-                    </div>
-                  )}
-                </div>
               </div>
             ) : (
               <>
@@ -3265,61 +3724,82 @@
                     )}
                   </div>
                 ) : (
-                  <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="mt-6 flex flex-col gap-4">
                     {(filter === 'all' || filter === 'tournaments') && tournaments.map(t => {
                       const tGameIds = new Set(gameGroups.filter(g => g.tournamentId === t.id).map(g => g.id));
                       const tSets = sets.filter(s => s.tournamentId === t.id || (s.gameId && tGameIds.has(s.gameId)));
                       return (
-                        <FolderCard
-                          key={`t-${t.id}`}
-                          kind="tournament"
-                          item={t}
-                          sets={tSets}
-                          gamesCount={tGameIds.size}
-                          selected={selectedKeys.has(`tournament:${t.id}`)}
-                          onToggleSelect={id => toggleSelect('tournament', id)}
-                          onOpen={handleOpenFolder}
-                          isDropTarget={dropTargetKey === `tournament:${t.id}`}
-                          onDragOver={e => handleFolderDragOver('tournament', t, e)}
-                          onDragLeave={e => handleFolderDragLeave('tournament', t, e)}
-                          onDrop={e => handleFolderDrop('tournament', t, e)}
-                        />
+                        <div key={`t-${t.id}`} className="flex flex-col gap-3 rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-200 lg:flex-row lg:items-stretch">
+                          <div className="w-full shrink-0 lg:w-[21rem]">
+                            <FolderCard
+                              kind="tournament"
+                              item={t}
+                              sets={tSets}
+                              gamesCount={tGameIds.size}
+                              selected={selectedKeys.has(`tournament:${t.id}`)}
+                              onToggleSelect={id => toggleSelect('tournament', id)}
+                              onOpen={handleOpenFolder}
+                              isDropTarget={dropTargetKey === `tournament:${t.id}`}
+                              onDragOver={e => handleFolderDragOver('tournament', t, e)}
+                              onDragLeave={e => handleFolderDragLeave('tournament', t, e)}
+                              onDrop={e => handleFolderDrop('tournament', t, e)}
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <InlineStatsChart sets={tSets} title="Tournament Aggregate Stats" emptyText="No sets with stats in this tournament yet" />
+                          </div>
+                        </div>
                       );
                     })}
 
-                    {(filter === 'all' ? topLevelGames : filter === 'games' ? gameGroups : []).map(g => (
-                      <FolderCard
-                        key={`g-${g.id}`}
-                        kind="game"
-                        item={g}
-                        sets={sets.filter(s => s.gameId === g.id)}
-                        selected={selectedKeys.has(`game:${g.id}`)}
-                        onToggleSelect={id => toggleSelect('game', id)}
-                        onOpen={handleOpenFolder}
-                        draggable={true}
-                        isDragging={dragItem?.kind === 'game' && dragItem.ids.includes(g.id)}
-                        onDragStart={e => startDrag('game', g.id, e)}
-                        onDragEnd={endDrag}
-                        isDropTarget={dropTargetKey === `game:${g.id}`}
-                        onDragOver={e => handleFolderDragOver('game', g, e)}
-                        onDragLeave={e => handleFolderDragLeave('game', g, e)}
-                        onDrop={e => handleFolderDrop('game', g, e)}
-                      />
-                    ))}
+                    {(filter === 'all' ? topLevelGames : filter === 'games' ? gameGroups : []).map(g => {
+                      const gSets = sets.filter(s => s.gameId === g.id);
+                      return (
+                        <div key={`g-${g.id}`} className="flex flex-col gap-3 rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-200 lg:flex-row lg:items-stretch">
+                          <div className="w-full shrink-0 lg:w-[21rem]">
+                            <FolderCard
+                              kind="game"
+                              item={g}
+                              sets={gSets}
+                              selected={selectedKeys.has(`game:${g.id}`)}
+                              onToggleSelect={id => toggleSelect('game', id)}
+                              onOpen={handleOpenFolder}
+                              draggable={true}
+                              isDragging={dragItem?.kind === 'game' && dragItem.ids.includes(g.id)}
+                              onDragStart={e => startDrag('game', g.id, e)}
+                              onDragEnd={endDrag}
+                              isDropTarget={dropTargetKey === `game:${g.id}`}
+                              onDragOver={e => handleFolderDragOver('game', g, e)}
+                              onDragLeave={e => handleFolderDragLeave('game', g, e)}
+                              onDrop={e => handleFolderDrop('game', g, e)}
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <InlineStatsChart sets={gSets} title="Game Aggregate Stats" emptyText="No sets with stats in this game yet" />
+                          </div>
+                        </div>
+                      );
+                    })}
 
                     {(filter === 'all' ? ungroupedSets : filter === 'sets' ? sets : []).map(s => (
-                      <GameCard
-                        key={s.id}
-                        game={s}
-                        selected={selectedKeys.has(`set:${s.id}`)}
-                        onToggleSelect={id => toggleSelect('set', id)}
-                        onOpen={onOpenGame}
-                        contextLabel={filter === 'sets' ? getSetContext(s).label : undefined}
-                        draggable={true}
-                        isDragging={dragItem?.kind === 'set' && dragItem.ids.includes(s.id)}
-                        onDragStart={e => startDrag('set', s.id, e)}
-                        onDragEnd={endDrag}
-                      />
+                      <div key={s.id} className="flex flex-col gap-3 rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-200 lg:flex-row lg:items-stretch">
+                        <div className="w-full shrink-0 lg:w-[21rem]">
+                          <GameCard
+                            game={s}
+                            selected={selectedKeys.has(`set:${s.id}`)}
+                            onToggleSelect={id => toggleSelect('set', id)}
+                            onOpen={onOpenGame}
+                            contextLabel={filter === 'sets' ? getSetContext(s).label : undefined}
+                            draggable={true}
+                            isDragging={dragItem?.kind === 'set' && dragItem.ids.includes(s.id)}
+                            onDragStart={e => startDrag('set', s.id, e)}
+                            onDragEnd={endDrag}
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <InlineStatsChart sets={[s]} title="Set Stats" emptyText="No stats recorded for this set yet" />
+                        </div>
+                      </div>
                     ))}
                   </div>
                 )}
@@ -3538,6 +4018,7 @@
           setRoute(next);
           if (auth.mode !== 'google') return;
           if (next.page === 'set' && next.id) {
+            if (loadedGameIdRef.current === next.id) return;
             const found = games.find(g => g.id === next.id);
             if (found) {
               loadedGameIdRef.current = found.id;
@@ -3673,6 +4154,34 @@
         if (!auth.user) return;
         const now = Date.now();
         const freshState = defaultState();
+
+        // Pre-fill roster from the most recent set in the same game, or fallback to the same tournament.
+        const hasNamedPlayers = s => (s?.state?.players || []).some(p => (p.name || '').trim());
+        const sameGameSource = gameId
+          ? games.find(s => s.gameId === gameId && hasNamedPlayers(s))
+          : null;
+        let sourceSet = sameGameSource;
+        if (!sourceSet && tournamentId) {
+          const tournGameIds = new Set(gameGroups.filter(g => g.tournamentId === tournamentId).map(g => g.id));
+          sourceSet = games.find(
+            s => (s.tournamentId === tournamentId || (s.gameId && tournGameIds.has(s.gameId))) && hasNamedPlayers(s)
+          ) || null;
+        }
+        if (sourceSet) {
+          const copiedPlayers = (sourceSet.state.players || [])
+            .filter(p => p && (p.name || '').trim())
+            .map(p => ({
+              id: String(p.id),
+              name: String(p.name),
+              position: String(p.position || ''),
+              active: !!p.active,
+            }));
+          while (copiedPlayers.length < 6) copiedPlayers.push(makePlayer());
+          freshState.players = copiedPlayers;
+          if (sourceSet.state.teamNames?.us) freshState.teamNames.us = sourceSet.state.teamNames.us;
+          if (sameGameSource && sourceSet.state.teamNames?.opp) freshState.teamNames.opp = sourceSet.state.teamNames.opp;
+        }
+
         const newGame = {
           id: uid(),
           gameId: gameId || null,
@@ -3707,7 +4216,7 @@
             },
           }).catch(err => handleCloudError(err, 'create set'));
         }
-      }, [auth.user, auth.idToken, handleCloudError]);
+      }, [auth.user, auth.idToken, games, gameGroups, handleCloudError]);
 
       const handleOpenGame = useCallback((gameId) => {
         const found = games.find(g => g.id === gameId);
@@ -3740,9 +4249,14 @@
       const handleGoToDashboard = useCallback(() => {
         loadedGameIdRef.current = null;
         setActiveGameId(null);
-        setOpenFolder(null);
-        setHashRoute('/dashboard');
-      }, []);
+        if (openFolder?.kind === 'game' && openFolder.id) {
+          setHashRoute(`/game/${encodeURIComponent(openFolder.id)}`);
+        } else if (openFolder?.kind === 'tournament' && openFolder.id) {
+          setHashRoute(`/tournament/${encodeURIComponent(openFolder.id)}`);
+        } else {
+          setHashRoute('/dashboard');
+        }
+      }, [openFolder]);
 
       const handleCreateGameGroup = useCallback(({ name, tournamentId = null }) => {
         if (!auth.user || !name) return;
@@ -4153,6 +4667,24 @@
       }, [auth.user, auth.idToken, games, activeGameId, handleCloudError, showToast]);
 
       const status = useMemo(() => lineupStatus(state.players), [state.players]);
+      const previousPlayers = useMemo(() => {
+        const byName = new Map();
+        games.forEach(g => {
+          (g.state?.players || []).forEach(p => {
+            const name = (p.name || '').trim();
+            if (!name) return;
+            const key = name.toLowerCase();
+            if (!byName.has(key)) {
+              byName.set(key, {
+                id: String(p.id),
+                name,
+                position: (p.position || '').trim().toUpperCase(),
+              });
+            }
+          });
+        });
+        return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+      }, [games]);
       useEffect(() => {
         if (!rosterOpen && !status.valid) setSetupConfirmed(false);
       }, [rosterOpen, status.valid]);
@@ -4283,6 +4815,7 @@
                 state={state}
                 status={status}
                 dispatch={dispatch}
+                previousPlayers={previousPlayers}
                 onStartMatch={() => setSetupConfirmed(true)}
               />
             ) : (
@@ -4405,7 +4938,7 @@
             )}
           </main>
 
-          <RosterDrawer open={rosterOpen} onClose={closeRoster} state={state} status={status} dispatch={dispatch} />
+          <RosterDrawer open={rosterOpen} onClose={closeRoster} state={state} status={status} dispatch={dispatch} previousPlayers={previousPlayers} />
           <StatsDrawer
             open={statsOpen}
             onClose={closeStats}
