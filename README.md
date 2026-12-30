@@ -27,7 +27,7 @@ The live site is https://ericreinke.com/volleyballstats/. It's served from S3 bu
 
 ## Usage
 
-1. Open **Roster / Subs**, enter names (and optional positions), and make sure exactly **6** players are `Active`.
+1. Open **Roster / Subs**, enter names (and optional positions), and make sure at least **6** players are `Active`.
 2. Tap stat buttons in the Action Grid to queue actions for the current rally.
 3. End the rally with **Point: Our Team** or **Point: Opponent**. This commits the rally and updates the Stats Table.
 4. Use **Undo Last Action**, **Clear Rally**, or **Undo Last Rally** to fix mistakes.

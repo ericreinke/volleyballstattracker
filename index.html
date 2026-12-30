@@ -4,9 +4,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <!-- Allow only Google OAuth / Identity Services network calls; block form posts. -->
+  <!-- Allow only Google OAuth / Identity Services and our backend API; block form posts. -->
   <meta http-equiv="Content-Security-Policy"
-    content="connect-src https://accounts.google.com https://www.googleapis.com https://oauth2.googleapis.com; form-action 'none'" />
+    content="connect-src https://accounts.google.com https://www.googleapis.com https://oauth2.googleapis.com https://noaqptp0yh.execute-api.us-east-1.amazonaws.com; form-action 'none'" />
   <title>Volleyball Stat Tracker</title>
 
   <!-- Google Identity Services (OAuth 2.0 client-side sign-in) -->
@@ -114,6 +114,85 @@
       !GOOGLE_OAUTH_CONFIG.clientId.startsWith('YOUR_GOOGLE_CLIENT_ID');
 
     /* ============================================================
+       Backend API Configuration (AWS HTTP API + Lambda + DynamoDB)
+       ============================================================ */
+    const API_BASE_URL = 'https://noaqptp0yh.execute-api.us-east-1.amazonaws.com';
+
+    function decodeJwtPayload(token) {
+      if (!token || typeof token !== 'string') return null;
+      const parts = token.split('.');
+      if (parts.length !== 3) return null;
+      try {
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+        const json = decodeURIComponent(
+          atob(b64 + pad)
+            .split('')
+            .map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+            .join('')
+        );
+        return JSON.parse(json);
+      } catch {
+        return null;
+      }
+    }
+
+    function isJwtExpired(token) {
+      const payload = decodeJwtPayload(token);
+      if (!payload || !payload.exp) return true;
+      return payload.exp * 1000 < Date.now() + 30000;
+    }
+
+    async function apiRequest(path, { method = 'GET', body, idToken } = {}) {
+      if (!idToken || isJwtExpired(idToken)) {
+        const err = new Error('Google session expired');
+        err.status = 401;
+        throw err;
+      }
+      const headers = { Authorization: `Bearer ${idToken}` };
+      const init = { method, headers };
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
+      }
+      const res = await fetch(`${API_BASE_URL}${path}`, init);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const err = new Error(data.error || `HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    }
+
+    function gameMetadataPayload(state) {
+      return {
+        teamNames: state.teamNames,
+        players: state.players,
+        video: state.video,
+        completed: !!state.completed,
+      };
+    }
+
+    function mergeGameAndSets(game, sets = []) {
+      const firstSet = (sets || []).find(s => Number(s.setNumber) === 1) || (sets || [])[0];
+      return {
+        id: String(game.id),
+        tournamentId: game.tournamentId || null,
+        createdAt: Number(game.createdAt) || Date.now(),
+        updatedAt: Number(game.updatedAt) || Number(game.createdAt) || Date.now(),
+        state: sanitizeMatchState({
+          teamNames: game.teamNames,
+          players: game.players,
+          video: game.video,
+          completed: game.completed,
+          rallies: firstSet ? firstSet.rallies : [],
+          currentRally: firstSet ? firstSet.currentRally : [],
+        }),
+      };
+    }
+
+    /* ============================================================
        Constants
        ============================================================ */
     const STORAGE_KEY = 'vbst.match.v1';
@@ -127,6 +206,8 @@
       {
         key: 'in_play', label: 'In Play', endsRally: null, header: 'text-slate-600 border-slate-300 bg-slate-100/80',
         actions: [
+          { type: 'SERVE_IN', label: 'Serve In', tone: 'neu' },
+          { type: 'PASS_0_IN', label: '0-pass', tone: 'neu' },
           { type: 'PASS_1', label: '1-pass', tone: 'neu' },
           { type: 'PASS_2', label: '2-pass', tone: 'neu' },
           { type: 'PASS_3', label: '3-pass', tone: 'neu' },
@@ -185,7 +266,7 @@
     const ACTION_TYPES = Object.keys(ACTION_INFO);
     const KILL_ACTIONS = new Set(['ATTACK_KILL', 'TIP_KILL', 'DUMP_KILL', 'DOWNBALL_KILL']);
     const FAULT_ACTIONS = new Set(['FAULT_NET', 'FAULT_UNDER', 'FAULT_FOOT', 'FAULT_BACKROW', 'FAULT_LIFT', 'FAULT_REACH']);
-    const ERROR_ACTIONS = new Set(['SERVE_OUT', 'PASS_0', 'SET_ERROR', 'ATTACK_ERROR', ...FAULT_ACTIONS]);
+    const ERROR_ACTIONS = new Set(['SERVE_OUT', 'PASS_0', 'PASS_0_IN', 'SET_ERROR', 'ATTACK_ERROR', ...FAULT_ACTIONS]);
 
     const TONE_BTN = {
       neu: 'border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200 hover:border-slate-400',
@@ -209,7 +290,8 @@
         players: Array.from({ length: 6 }, () => makePlayer()),
         rallies: [],          // [{ id, winner: 'us'|'opp', actions: [...], committedAt }]
         currentRally: [],     // [{ playerId, actionType, timestamp }]
-        video: { url: '', open: false },
+        video: { url: '', open: false, layout: 'split' },
+        completed: false,
       };
     }
 
@@ -235,6 +317,7 @@
             : [],
           currentRally: Array.isArray(s.currentRally) ? s.currentRally.filter(isValidAction) : [],
           video: { ...d.video, ...(s.video || {}) },
+          completed: !!s.completed,
         };
       } catch (e) {
         console.warn('Could not load saved match, starting fresh.', e);
@@ -250,7 +333,7 @@
         lineup: named,
         namedCount: named.length,
         unnamed,
-        valid: active.length === REQUIRED_ACTIVE && unnamed === 0,
+        valid: active.length >= REQUIRED_ACTIVE && unnamed === 0,
       };
     }
 
@@ -303,6 +386,8 @@
           return { ...state, teamNames: { ...state.teamNames, [action.side]: action.name } };
         case 'SET_VIDEO':
           return { ...state, video: { ...state.video, ...action.patch } };
+        case 'SET_COMPLETED':
+          return { ...state, completed: !!action.completed };
         case 'RESET': {
           const fresh = defaultState();
           if (action.clearRoster) return fresh;
@@ -346,7 +431,7 @@
       const E = c.ATTACK_ERROR;
       const TA = K + c.ATTACK_IN + E;
       const BLK = c.BLOCK_SOLO + 0.5 * c.BLOCK_ASSIST;
-      const REC = c.PASS_0 + c.PASS_1 + c.PASS_2 + c.PASS_3;
+      const REC = c.PASS_0 + c.PASS_0_IN + c.PASS_1 + c.PASS_2 + c.PASS_3;
       const FLT = c.FAULT_NET + c.FAULT_UNDER + c.FAULT_FOOT + c.FAULT_BACKROW + c.FAULT_LIFT + c.FAULT_REACH;
       return {
         K, HIT: TA ? (K - E) / TA : null, AST: c.AST, SA: c.ACE, BLK, TP: K + c.ACE + BLK,
@@ -486,55 +571,176 @@
     /* ============================================================
        Components
        ============================================================ */
-    function VideoPanel({ video, onChange }) {
+    function VideoPanel({ video, onChange, filmMode, onEnterFilm, onExitFilm, onSetLayout }) {
       const [draft, setDraft] = useState(video.url);
       const [error, setError] = useState('');
+      const [showUrlForm, setShowUrlForm] = useState(!parseYouTube(video.url));
       const parsed = useMemo(() => parseYouTube(video.url), [video.url]);
+      const isOverlay = filmMode && video.layout === 'overlay';
+
+      useEffect(() => {
+        setDraft(video.url);
+        if (!parseYouTube(video.url)) setShowUrlForm(true);
+      }, [video.url]);
 
       const submit = e => {
         e.preventDefault();
         if (!draft.trim()) { setError(''); onChange({ url: '' }); return; }
         if (!parseYouTube(draft)) { setError('Not a recognized YouTube link. Use youtube.com/watch?v=… or youtu.be/…'); return; }
         setError('');
-        onChange({ url: draft.trim() });
+        onChange({ url: draft.trim(), open: true });
+        setShowUrlForm(false);
       };
 
+      const bodyOpen = filmMode || video.open;
+
       return (
-        <div className="bg-black text-slate-200">
-          <div className="mx-auto flex h-9 max-w-[1600px] items-center px-3">
-            <button
-              type="button"
-              onClick={() => onChange({ open: !video.open })}
-              aria-expanded={video.open}
-              className="flex items-center gap-2 rounded px-2 py-1 text-xs font-semibold uppercase tracking-wider text-slate-300 hover:bg-white/10 hover:text-white"
-            >
-              <span className={`inline-block transition-transform ${video.open ? 'rotate-90' : ''}`}>▶</span>
-              Game Film
-              <span className="font-normal normal-case tracking-normal text-slate-500">
-                {parsed ? (video.open ? '(click to collapse)' : '(video loaded, click to expand)') : '(optional YouTube embed)'}
-              </span>
-            </button>
+        <div
+          className={
+            filmMode
+              ? 'flex h-full min-h-0 flex-1 flex-col overflow-hidden rounded-xl bg-slate-950 text-slate-200 shadow-sm ring-1 ring-slate-800'
+              : 'overflow-hidden rounded-xl bg-slate-900 text-slate-200 shadow-sm ring-1 ring-slate-800'
+          }
+        >
+          {/* Header bar */}
+          <div
+            className={
+              filmMode
+                ? 'flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/95 px-2.5 py-1.5'
+                : 'flex h-11 items-center justify-between gap-2 px-4'
+            }
+          >
+            {filmMode ? (
+              <>
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  {showUrlForm || !parsed ? (
+                    <form onSubmit={submit} className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <input
+                        value={draft}
+                        onChange={e => setDraft(e.target.value)}
+                        placeholder="Paste YouTube link (youtube.com/watch?v=… or youtu.be/…)"
+                        className="min-w-[10rem] flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                      />
+                      <button type="submit" className="shrink-0 rounded-md bg-sky-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-sky-500">Load</button>
+                      {parsed && (
+                        <button type="button" onClick={() => setShowUrlForm(false)} className="shrink-0 rounded-md px-2 py-1 text-xs text-slate-400 hover:bg-white/10 hover:text-white">Hide</button>
+                      )}
+                      {video.url && (
+                        <button type="button" onClick={() => { setDraft(''); setError(''); onChange({ url: '' }); setShowUrlForm(true); }}
+                          className="shrink-0 rounded-md border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-white/10">Remove</button>
+                      )}
+                    </form>
+                  ) : (
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="truncate text-xs font-semibold text-slate-300">🎬 Game Film</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowUrlForm(true)}
+                        className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-white/10 hover:text-white"
+                      >
+                        Change URL
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex rounded-md bg-slate-950 p-0.5 ring-1 ring-slate-700" role="group" aria-label="Film layout mode">
+                    <button
+                      type="button"
+                      onClick={() => onSetLayout('split')}
+                      title="Side-by-side: compact buttons on the left, video on the right with zero overlap"
+                      className={`rounded px-2 py-0.5 text-[11px] font-semibold transition ${!isOverlay ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                    >
+                      Side-by-Side
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSetLayout('overlay')}
+                      title="Overlay: full-width video with floating semi-transparent controls on the left"
+                      className={`rounded px-2 py-0.5 text-[11px] font-semibold transition ${isOverlay ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                    >
+                      Overlay
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onExitFilm}
+                    title="Return to standard scrollable layout"
+                    className="rounded-md border border-slate-700 px-2 py-0.5 text-[11px] font-semibold text-slate-300 hover:bg-white/10 hover:text-white"
+                  >
+                    Exit Film
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onChange({ open: !video.open })}
+                  aria-expanded={video.open}
+                  className="flex items-center gap-2 rounded px-2 py-1 text-xs font-semibold uppercase tracking-wider text-slate-300 hover:bg-white/10 hover:text-white"
+                >
+                  <span className={`inline-block transition-transform ${video.open ? 'rotate-90' : ''}`}>▶</span>
+                  Game Film
+                  <span className="font-normal normal-case tracking-normal text-slate-400">
+                    {parsed ? (video.open ? '(video loaded)' : '(video loaded, click to open)') : '(YouTube embed)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onEnterFilm}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-sky-500"
+                >
+                  <span>Open Film Mode</span>
+                  <span aria-hidden="true">→</span>
+                </button>
+              </>
+            )}
           </div>
 
-          {/* Kept mounted while collapsed so playback position is preserved. */}
-          <div className={video.open ? 'pb-3' : 'hidden'}>
-            <form onSubmit={submit} className="mx-auto flex max-w-[1600px] flex-wrap gap-2 px-3 pb-2">
-              <input
-                value={draft}
-                onChange={e => setDraft(e.target.value)}
-                placeholder="Paste a YouTube link: https://www.youtube.com/watch?v=… or https://youtu.be/…"
-                className="min-w-[16rem] flex-1 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
-              />
-              <button type="submit" className="rounded-md bg-sky-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-sky-500">Load</button>
-              {video.url && (
-                <button type="button" onClick={() => { setDraft(''); setError(''); onChange({ url: '' }); }}
-                  className="rounded-md border border-slate-700 px-3 py-1.5 text-sm text-slate-300 hover:bg-white/10">Remove</button>
-              )}
-            </form>
-            {error && <p className="mx-auto max-w-[1600px] px-3 pb-2 text-sm text-rose-400">{error}</p>}
+          {/* Kept mounted while collapsed / switching modes so playback position is preserved. */}
+          <div
+            className={
+              bodyOpen
+                ? filmMode
+                  ? 'flex min-h-0 flex-1 flex-col'
+                  : 'border-t border-slate-800 px-4 pb-4 pt-3'
+                : 'hidden'
+            }
+          >
+            {!filmMode && (
+              <form onSubmit={submit} className="flex flex-wrap gap-2 pb-2">
+                <input
+                  value={draft}
+                  onChange={e => setDraft(e.target.value)}
+                  placeholder="Paste a YouTube link: https://www.youtube.com/watch?v=… or https://youtu.be/…"
+                  className="min-w-[16rem] flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                />
+                <button type="submit" className="rounded-md bg-sky-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-sky-500">Load</button>
+                {video.url && (
+                  <button type="button" onClick={() => { setDraft(''); setError(''); onChange({ url: '' }); }}
+                    className="rounded-md border border-slate-700 px-3 py-1.5 text-sm text-slate-300 hover:bg-white/10">Remove</button>
+                )}
+              </form>
+            )}
+            {error && <p className={filmMode ? 'shrink-0 bg-rose-950/70 px-3 py-1 text-xs text-rose-300' : 'pb-2 text-sm text-rose-400'}>{error}</p>}
             {parsed ? (
-              <div className="mx-auto px-3" style={{ width: 'min(100%, calc(36vh * 16 / 9))' }}>
-                <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-slate-900">
+              <div
+                className={
+                  filmMode
+                    ? `relative flex min-h-0 flex-1 items-center ${isOverlay ? 'justify-end' : 'justify-center'} bg-black p-1`
+                    : 'mx-auto pt-1'
+                }
+                style={filmMode ? undefined : { width: 'min(100%, calc(42vh * 16 / 9))' }}
+              >
+                <div
+                  className={
+                    filmMode
+                      ? 'relative h-full w-full overflow-hidden rounded-lg bg-black'
+                      : 'relative aspect-video w-full overflow-hidden rounded-lg bg-black'
+                  }
+                >
                   <iframe
                     key={parsed.id + ':' + parsed.start}
                     className="absolute inset-0 h-full w-full"
@@ -548,19 +754,31 @@
                 </div>
               </div>
             ) : (
-              <p className="mx-auto max-w-[1600px] px-3 text-sm text-slate-500">No video loaded.</p>
+              filmMode ? (
+                <div className="flex flex-1 items-center justify-center bg-black px-6 text-center">
+                  <div className="max-w-md">
+                    <div className="text-3xl">🎬</div>
+                    <p className="mt-2 text-sm font-semibold text-slate-200">Paste a YouTube game film link above</p>
+                    <p className="mt-1 text-xs text-slate-400">
+                      Track every rally live right next to the video with no scrolling or tab switching.
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-sm text-slate-400">No video loaded.</p>
+              )
             )}
           </div>
         </div>
       );
     }
 
-    function Scoreboard({ teamNames, score, status, rallyNumber, auth, onOpenRoster, onReset, onSignOut, onGoToLogin, onGoToDashboard }) {
+    function TopNavBar({ auth, onSignOut, onGoToLogin, onGoToDashboard }) {
       const isGoogle = auth.mode === 'google' && auth.user;
       return (
-        <div className="bg-slate-900 text-white">
-          <div className="mx-auto grid max-w-[1600px] grid-cols-1 items-center gap-2 px-3 py-2 md:grid-cols-[1fr_auto_1fr]">
-            <div className="flex items-center justify-between gap-3 md:justify-start">
+        <header className="sticky top-0 z-30 bg-slate-900 text-white shadow-lg">
+          <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-3 px-3 py-2.5 sm:px-4">
+            <div className="flex items-center gap-3">
               {isGoogle && onGoToDashboard && (
                 <button
                   type="button"
@@ -571,14 +789,113 @@
                   <span>Dashboard</span>
                 </button>
               )}
-              <div className="hidden md:block">
+              <div>
                 <div className="text-sm font-bold tracking-tight">🏐 Volleyball Stat Tracker</div>
-                <div className="text-[11px] text-slate-400">
+                <div className="hidden text-[11px] text-slate-400 sm:block">
                   {isGoogle ? `Signed in as ${auth.user.email || auth.user.name}` : 'Guest mode — sign in to save games'}
                 </div>
               </div>
             </div>
 
+            <div className="flex items-center gap-2">
+              {isGoogle ? (
+                <div className="flex items-center gap-2 rounded-full bg-white/10 py-0.5 pl-1 pr-2.5">
+                  {auth.user.picture ? (
+                    <img src={auth.user.picture} alt="" referrerPolicy="no-referrer" className="h-6 w-6 rounded-full object-cover" />
+                  ) : (
+                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-600 text-[11px] font-bold">
+                      {(auth.user.name || auth.user.email || '?')[0].toUpperCase()}
+                    </span>
+                  )}
+                  <span className="hidden max-w-[10rem] truncate text-xs font-medium text-slate-200 sm:inline" title={auth.user.email || auth.user.name}>
+                    {auth.user.name || auth.user.email}
+                  </span>
+                  <button type="button" onClick={onSignOut} className="text-[11px] font-semibold text-slate-300 hover:text-white">Sign out</button>
+                </div>
+              ) : (
+                <button type="button" onClick={onGoToLogin} className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500">
+                  Sign in
+                </button>
+              )}
+            </div>
+          </div>
+        </header>
+      );
+    }
+
+    function Scoreboard({ teamNames, score, status, onOpenRoster, onReset, filmMode, onToggleFilm, completed = false, onToggleComplete }) {
+      if (completed) {
+        return (
+          <section aria-label="Match scoreboard" className="rounded-xl bg-slate-900 px-4 py-3 text-white shadow-sm ring-1 ring-slate-800">
+            <div className="flex flex-col items-center justify-between gap-3 md:flex-row">
+              <div className="flex items-center justify-center gap-3 sm:gap-5">
+                <div className="max-w-[10rem] truncate text-right text-xs font-semibold uppercase tracking-wider text-emerald-300" title={teamNames.us}>{teamNames.us}</div>
+                <div className="min-w-[2.5ch] text-center text-4xl font-black tabular-nums leading-none">{score.us}</div>
+                <div className="text-2xl font-light text-slate-500">:</div>
+                <div className="min-w-[2.5ch] text-center text-4xl font-black tabular-nums leading-none">{score.opp}</div>
+                <div className="max-w-[10rem] truncate text-xs font-semibold uppercase tracking-wider text-rose-300" title={teamNames.opp}>{teamNames.opp}</div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-center gap-2 md:justify-end">
+                <span className="rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-500/40">
+                  Complete
+                </span>
+                {onToggleComplete && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleComplete(false)}
+                    className="rounded-md bg-white/10 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-white/20"
+                  >
+                    Edit
+                  </button>
+                )}
+              </div>
+            </div>
+          </section>
+        );
+      }
+
+      if (filmMode) {
+        return (
+          <section aria-label="Match scoreboard" className="shrink-0 rounded-lg bg-slate-900 px-3 py-1.5 text-white shadow-sm ring-1 ring-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 sm:gap-3">
+                <div className="max-w-[8rem] truncate text-right text-[11px] font-semibold uppercase tracking-wider text-emerald-300" title={teamNames.us}>{teamNames.us}</div>
+                <div className="min-w-[2ch] text-center text-2xl font-black tabular-nums leading-none">{score.us}</div>
+                <div className="text-lg font-light text-slate-500">:</div>
+                <div className="min-w-[2ch] text-center text-2xl font-black tabular-nums leading-none">{score.opp}</div>
+                <div className="max-w-[8rem] truncate text-[11px] font-semibold uppercase tracking-wider text-rose-300" title={teamNames.opp}>{teamNames.opp}</div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onOpenRoster}
+                  title={status.valid ? 'Lineup ready' : `At least ${REQUIRED_ACTIVE} named players must be Active`}
+                  className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${status.valid ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/40' : 'bg-amber-500/15 text-amber-300 ring-amber-500/50'}`}
+                >
+                  {status.namedCount} Active
+                </button>
+                {onToggleComplete && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleComplete(true)}
+                    className="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-500"
+                  >
+                    Stop Recording
+                  </button>
+                )}
+                <button type="button" onClick={onOpenRoster} className="rounded-md bg-white/10 px-2.5 py-1 text-[11px] font-semibold hover:bg-white/20">Roster / Subs</button>
+                <button type="button" onClick={onReset} className="rounded-md px-2.5 py-1 text-[11px] font-semibold text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/15">Reset</button>
+              </div>
+            </div>
+          </section>
+        );
+      }
+
+      return (
+        <section aria-label="Match scoreboard" className="rounded-xl bg-slate-900 px-4 py-3 text-white shadow-sm ring-1 ring-slate-800">
+          <div className="flex flex-col items-center justify-between gap-3 md:flex-row">
             <div className="flex items-center justify-center gap-3 sm:gap-5">
               <div className="max-w-[10rem] truncate text-right text-xs font-semibold uppercase tracking-wider text-emerald-300" title={teamNames.us}>{teamNames.us}</div>
               <div className="min-w-[2.5ch] text-center text-4xl font-black tabular-nums leading-none">{score.us}</div>
@@ -591,54 +908,56 @@
               <button
                 type="button"
                 onClick={onOpenRoster}
-                title={status.valid ? 'Lineup ready' : 'Exactly 6 named players must be Active'}
+                title={status.valid ? 'Lineup ready' : `At least ${REQUIRED_ACTIVE} named players must be Active`}
                 className={`rounded-full px-3 py-1 text-xs font-semibold ring-1 ${status.valid ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/40' : 'bg-amber-500/15 text-amber-300 ring-amber-500/50'}`}
               >
-                Active Players: {status.namedCount} / {REQUIRED_ACTIVE}
+                Active Players: {status.namedCount} (min {REQUIRED_ACTIVE})
+              </button>
+              {onToggleComplete && (
+                <button
+                  type="button"
+                  onClick={() => onToggleComplete(true)}
+                  className="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
+                >
+                  Stop Recording
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onToggleFilm}
+                title="Open Film Mode: side-by-side YouTube video and compact controls on one screen"
+                className="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+              >
+                🎬 Film Mode
               </button>
               <button type="button" onClick={onOpenRoster} className="rounded-md bg-white/10 px-3 py-1.5 text-xs font-semibold hover:bg-white/20">Roster / Subs</button>
               <button type="button" onClick={onReset} className="rounded-md px-3 py-1.5 text-xs font-semibold text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/15">Reset Match</button>
-              {isGoogle ? (
-                <div className="flex items-center gap-2 rounded-full bg-white/10 py-0.5 pl-1 pr-2.5">
-                  {auth.user.picture ? (
-                    <img src={auth.user.picture} alt="" referrerPolicy="no-referrer" className="h-6 w-6 rounded-full object-cover" />
-                  ) : (
-                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-600 text-[11px] font-bold">
-                      {(auth.user.name || auth.user.email || '?')[0].toUpperCase()}
-                    </span>
-                  )}
-                  <span className="hidden max-w-[8rem] truncate text-xs font-medium text-slate-200 xl:inline" title={auth.user.email || auth.user.name}>
-                    {auth.user.name || auth.user.email}
-                  </span>
-                  <button type="button" onClick={onSignOut} className="text-[11px] font-semibold text-slate-300 hover:text-white">Sign out</button>
-                </div>
-              ) : (
-                <button type="button" onClick={onGoToLogin} className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500">
-                  Sign in
-                </button>
-              )}
             </div>
           </div>
-        </div>
+        </section>
       );
     }
 
-    function StagingBar({ currentRally, playersById, rallyNumber, hasRallies, dispatch, onUndoRally }) {
+    function StagingBar({ currentRally, playersById, rallyNumber, hasRallies, dispatch, onUndoRally, compact, onOpenStats }) {
       const scrollRef = useRef(null);
       useEffect(() => {
         if (scrollRef.current) scrollRef.current.scrollLeft = scrollRef.current.scrollWidth;
       }, [currentRally.length]);
       const empty = currentRally.length === 0;
-      const btn = 'rounded-md px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40';
+      const btn = compact
+        ? 'rounded-md px-2 py-1 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40'
+        : 'rounded-md px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40';
 
       return (
-        <div className="border-t border-slate-700 bg-slate-800 text-white">
-          <div className="mx-auto flex max-w-[1600px] flex-col gap-2 px-3 py-2 xl:flex-row xl:items-center">
+        <section aria-label="Current rally" className={compact ? 'shrink-0 rounded-lg bg-slate-800 px-2.5 py-1.5 text-white shadow-sm ring-1 ring-slate-700' : 'rounded-xl bg-slate-800 px-3 py-2.5 text-white shadow-sm ring-1 ring-slate-700'}>
+          <div className={compact ? 'flex items-center gap-2' : 'flex flex-col gap-2 xl:flex-row xl:items-center'}>
             <div className="flex min-w-0 flex-1 items-center gap-2">
-              <span className="shrink-0 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Rally #{rallyNumber}</span>
-              <div ref={scrollRef} className="thin-scroll flex min-h-[2.25rem] flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap rounded-md bg-slate-950/60 px-2 py-1">
+              <span className="shrink-0 text-[11px] font-semibold uppercase tracking-wider text-slate-400">#{rallyNumber}</span>
+              <div ref={scrollRef} className={`thin-scroll flex flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap rounded-md bg-slate-950/60 px-2 ${compact ? 'min-h-[1.75rem] py-0.5' : 'min-h-[2.25rem] py-1'}`}>
                 {empty ? (
-                  <span className="text-sm italic text-slate-500">No actions queued. Select a player, then tap an action below — or tap an Opponent button.</span>
+                  <span className={`${compact ? 'text-xs' : 'text-sm'} italic text-slate-500`}>
+                    {compact ? 'Select a player, then an action…' : 'No actions queued. Select a player, then tap an action above — or tap an Opponent button.'}
+                  </span>
                 ) : currentRally.map((a, i) => {
                   const info = ACTION_INFO[a.actionType];
                   const p = playersById[a.playerId];
@@ -655,23 +974,43 @@
                 })}
               </div>
             </div>
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
-              <button type="button" disabled={empty} onClick={() => dispatch({ type: 'UNDO_ACTION' })} className={`${btn} bg-slate-700 hover:bg-slate-600`}>↶ Undo Last Action</button>
-              <button type="button" disabled={empty} onClick={() => dispatch({ type: 'CLEAR_RALLY' })} className={`${btn} bg-slate-700 hover:bg-slate-600`}>Clear Rally</button>
-              <span className="mx-1 hidden h-6 w-px bg-slate-600 sm:block" />
-              <button type="button" disabled={!hasRallies} onClick={onUndoRally} className={`${btn} text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-400/10`}>↶ Undo Last Rally</button>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <button type="button" disabled={empty} onClick={() => dispatch({ type: 'UNDO_ACTION' })} className={`${btn} bg-slate-700 hover:bg-slate-600`}>↶ {compact ? 'Undo' : 'Undo Last Action'}</button>
+              <button type="button" disabled={empty} onClick={() => dispatch({ type: 'CLEAR_RALLY' })} className={`${btn} bg-slate-700 hover:bg-slate-600`}>{compact ? 'Clear' : 'Clear Rally'}</button>
+              <button type="button" disabled={!hasRallies} onClick={onUndoRally} className={`${btn} text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-400/10`}>↶ {compact ? 'Undo Rally' : 'Undo Last Rally'}</button>
+              {compact && onOpenStats && (
+                <>
+                  <span className="mx-0.5 h-5 w-px bg-slate-600" />
+                  <button type="button" onClick={onOpenStats} className={`${btn} bg-emerald-600 text-white hover:bg-emerald-500`}>
+                    📊 Stats &amp; History
+                  </button>
+                </>
+              )}
             </div>
           </div>
-        </div>
+        </section>
       );
     }
 
     const STAT_BTN_SIZE = 'w-32 h-14 sm:w-36 sm:h-14 md:w-40 md:h-14 shrink-0';
 
-    function ActionButton({ action, disabled, awaitingPlayer, onClick }) {
+    function ActionButton({ action, disabled, awaitingPlayer, onClick, compact, overlay }) {
       const [flash, setFlash] = useState(false);
       const timer = useRef();
       useEffect(() => () => clearTimeout(timer.current), []);
+
+      const overlayTone = {
+        neu: 'border-slate-500/70 bg-slate-800/80 text-slate-100 hover:bg-slate-700/90',
+        pos: 'border-emerald-400/60 bg-emerald-900/75 text-emerald-100 hover:bg-emerald-800/90',
+        err: 'border-rose-400/60 bg-rose-900/75 text-rose-100 hover:bg-rose-800/90',
+        flt: 'border-amber-400/60 bg-amber-900/75 text-amber-100 hover:bg-amber-800/90',
+      };
+
+      const sizeCls = compact
+        ? 'h-8 w-full px-1.5 text-[11px] leading-tight'
+        : `${STAT_BTN_SIZE} px-2 text-xs sm:text-sm leading-tight`;
+      const toneCls = overlay ? overlayTone[action.tone] : TONE_BTN[action.tone];
+
       return (
         <button
           type="button"
@@ -682,16 +1021,17 @@
             clearTimeout(timer.current);
             timer.current = setTimeout(() => setFlash(false), 220);
           }}
-          className={`${STAT_BTN_SIZE} flex items-center justify-center select-none rounded-lg border px-2 text-center text-xs sm:text-sm font-semibold leading-tight transition active:scale-95 disabled:cursor-not-allowed ${awaitingPlayer ? 'disabled:opacity-55' : 'disabled:opacity-40'} ${TONE_BTN[action.tone]} ${flash ? 'ring-2 ring-blue-500 ring-offset-1' : ''}`}
+          className={`${sizeCls} flex items-center justify-center select-none rounded-lg border text-center font-semibold transition active:scale-95 disabled:cursor-not-allowed ${awaitingPlayer ? 'disabled:opacity-50' : 'disabled:opacity-35'} ${toneCls} ${flash ? 'ring-2 ring-blue-500 ring-offset-1' : ''}`}
         >
-          {action.label}
+          <span className="truncate">{action.label}</span>
         </button>
       );
     }
 
-    function ActionGrid({ status, currentRally, maxHeight, teamNames, dispatch, onOpenRoster, showToast }) {
+    function ActionGrid({ status, currentRally, maxHeight, teamNames, dispatch, onOpenRoster, showToast, compact, overlay }) {
       const { lineup, valid } = status;
       const [selectedPlayerIds, setSelectedPlayerIds] = useState([]);
+      const [overlayCollapsed, setOverlayCollapsed] = useState(false);
 
       const selectedPlayers = useMemo(() => {
         if (!valid) return [];
@@ -715,6 +1055,10 @@
         return () => window.removeEventListener('keydown', onKeyDown);
       }, [selectedPlayerIds.length]);
 
+      useEffect(() => {
+        if (!overlay) setOverlayCollapsed(false);
+      }, [overlay]);
+
       const rallyCounts = useMemo(() => {
         const c = {};
         currentRally.forEach(a => { c[a.playerId] = (c[a.playerId] || 0) + 1; });
@@ -723,9 +1067,9 @@
 
       let message = null;
       if (!valid) {
-        const parts = [`Active Players: ${status.namedCount} / ${REQUIRED_ACTIVE}.`];
+        const parts = [`Active Players: ${status.namedCount} (min ${REQUIRED_ACTIVE}).`];
         if (status.unnamed) parts.push(`${status.unnamed} active slot${status.unnamed > 1 ? 's need' : ' needs'} a name.`);
-        parts.push('Exactly 6 named players must be Active to record actions.');
+        parts.push(`At least ${REQUIRED_ACTIVE} named players must be Active to record actions.`);
         message = parts.join(' ');
       }
 
@@ -762,6 +1106,182 @@
         showToast(`Point: ${oppAction.winner === 'us' ? teamNames.us : teamNames.opp} (${oppAction.label})`);
         setSelectedPlayerIds([]);
       };
+
+      // Compact Film Mode layout (used for both Side-by-Side and floating Overlay)
+      if (compact) {
+        if (overlay && overlayCollapsed) {
+          return (
+            <button
+              type="button"
+              onClick={() => setOverlayCollapsed(false)}
+              className="pointer-events-auto rounded-lg bg-slate-900/85 px-3 py-2 text-xs font-bold text-white shadow-lg ring-1 ring-white/20 backdrop-blur-md hover:bg-slate-800"
+            >
+              ▶ Show Controls
+            </button>
+          );
+        }
+
+        const headerOverlayCls = {
+          in_play: 'text-slate-300',
+          point_won: 'text-emerald-300',
+          point_lost: 'text-rose-300',
+          faults: 'text-amber-300',
+        };
+        const headerLightCls = {
+          in_play: 'text-slate-600',
+          point_won: 'text-emerald-700',
+          point_lost: 'text-rose-700',
+          faults: 'text-amber-800',
+        };
+
+        return (
+          <section
+            className={
+              overlay
+                ? 'pointer-events-auto flex max-h-full w-[308px] flex-col overflow-hidden rounded-xl bg-slate-950/72 text-white shadow-2xl ring-1 ring-white/20 backdrop-blur-md'
+                : 'flex h-full min-h-0 flex-col overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-slate-200'
+            }
+          >
+            {message && (
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-300/40 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                <span className="truncate">⚠ {message}</span>
+                <button type="button" onClick={onOpenRoster} className="shrink-0 rounded bg-amber-500 px-2 py-0.5 text-[10px] font-semibold text-white">Roster</button>
+              </div>
+            )}
+
+            <div className="thin-scroll flex-1 overflow-y-auto p-2 space-y-2">
+              {/* Players header */}
+              <div>
+                <div className="mb-1 flex items-center justify-between px-0.5">
+                  <span className={`text-[10px] font-bold uppercase tracking-wider ${overlay ? 'text-slate-300' : 'text-slate-500'}`}>
+                    1. Players
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {selectedPlayers.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPlayerIds([])}
+                        className={`text-[10px] font-semibold hover:underline ${overlay ? 'text-sky-300' : 'text-blue-600'}`}
+                      >
+                        Clear
+                      </button>
+                    )}
+                    {overlay && (
+                      <button
+                        type="button"
+                        onClick={() => setOverlayCollapsed(true)}
+                        title="Minimize controls overlay"
+                        className="rounded px-1.5 py-0.5 text-[10px] font-semibold text-slate-300 hover:bg-white/15 hover:text-white"
+                      >
+                        Hide ✕
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {lineup.length === 0 ? (
+                  <div className="py-3 text-center text-xs text-slate-400">
+                    No active players. <button type="button" onClick={onOpenRoster} className="underline">Set up roster</button>.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-3 gap-1">
+                    {lineup.map(p => {
+                      const isSelected = selectedSet.has(p.id);
+                      const count = rallyCounts[p.id] || 0;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          disabled={!valid}
+                          aria-pressed={isSelected}
+                          onClick={() => togglePlayer(p.id)}
+                          title={p.name}
+                          className={`flex h-9 flex-col items-center justify-center rounded-lg border px-1 text-center transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
+                            isSelected
+                              ? 'border-blue-500 bg-blue-600 text-white shadow-sm ring-2 ring-blue-300/80'
+                              : overlay
+                                ? 'border-white/20 bg-slate-900/75 text-white hover:bg-slate-800/90'
+                                : 'border-slate-300 bg-slate-50 text-slate-800 hover:border-blue-400 hover:bg-blue-50/70'
+                          }`}
+                        >
+                          <span className="max-w-full truncate text-[11px] font-bold leading-none">{p.name}</span>
+                          {(p.position || count > 0) && (
+                            <span className={`mt-0.5 text-[9px] font-semibold leading-none ${isSelected ? 'text-blue-100' : overlay ? 'text-slate-300' : 'text-slate-500'}`}>
+                              {p.position}{p.position && count > 0 ? ' · ' : ''}{count > 0 ? count : ''}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Status hint */}
+              <div className="px-0.5 text-[10px] leading-tight">
+                {isMultiSelect ? (
+                  <span className="font-semibold text-emerald-500">
+                    Block Assist: {selectedPlayers.map(p => p.name).join(', ')} — tap Block
+                  </span>
+                ) : selectedPlayers.length === 1 ? (
+                  <span className={overlay ? 'font-semibold text-sky-300' : 'font-semibold text-blue-700'}>
+                    Selected: {selectedPlayers[0].name}{selectedPlayers[0].position ? ` (${selectedPlayers[0].position})` : ''}
+                  </span>
+                ) : (
+                  <span className={overlay ? 'text-slate-400' : 'text-slate-400'}>
+                    2. Tap an action after selecting player(s)
+                  </span>
+                )}
+              </div>
+
+              {/* Action groups stacked compactly */}
+              {ACTION_COLUMNS.map(col => (
+                <div key={col.key}>
+                  <div className={`mb-1 px-0.5 text-[10px] font-bold uppercase tracking-wider ${overlay ? headerOverlayCls[col.key] : headerLightCls[col.key]}`}>
+                    {col.label}
+                  </div>
+                  <div className={`grid gap-1 ${col.actions.length === 4 ? 'grid-cols-2' : 'grid-cols-3'}`}>
+                    {col.actions.map(a => {
+                      const isDisabled = !valid || selectedPlayers.length === 0 || (isMultiSelect && a.type !== 'BLOCK_SOLO');
+                      return (
+                        <ActionButton
+                          key={a.type}
+                          action={a}
+                          compact
+                          overlay={overlay}
+                          disabled={isDisabled}
+                          awaitingPlayer={valid && selectedPlayers.length === 0}
+                          onClick={() => handleActionClick(a, col.endsRally)}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+
+              {/* Opponent quick buttons */}
+              <div className={`border-t pt-2 ${overlay ? 'border-white/15' : 'border-slate-200'}`}>
+                <div className={`mb-1 px-0.5 text-[10px] font-bold uppercase tracking-wider ${overlay ? 'text-slate-300' : 'text-slate-600'}`}>
+                  Opponent (no player needed)
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  {OPPONENT_ACTIONS.map(a => (
+                    <ActionButton
+                      key={a.type}
+                      action={a}
+                      compact
+                      overlay={overlay}
+                      disabled={!valid || isMultiSelect}
+                      awaitingPlayer={false}
+                      onClick={() => handleOpponentClick(a)}
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+          </section>
+        );
+      }
 
       return (
         <section className="overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-slate-200">
@@ -1101,6 +1621,125 @@
       );
     }
 
+    function RosterFields({ state, status, dispatch }) {
+      const historyIds = useMemo(() => playerIdsWithHistory(state), [state.rallies, state.currentRally]);
+      const activeTotal = state.players.filter(p => p.active).length;
+      const input = 'rounded-md border border-slate-300 px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500';
+
+      return (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="min-w-0 text-xs font-semibold text-slate-600">Our team name
+              <input className={`${input} mt-1 w-full`} value={state.teamNames.us}
+                onChange={e => dispatch({ type: 'SET_TEAM_NAME', side: 'us', name: e.target.value })}
+                onBlur={e => { if (!e.target.value.trim()) dispatch({ type: 'SET_TEAM_NAME', side: 'us', name: DEFAULT_TEAM_NAMES.us }); }} />
+            </label>
+            <label className="min-w-0 text-xs font-semibold text-slate-600">Opponent name
+              <input className={`${input} mt-1 w-full`} value={state.teamNames.opp}
+                onChange={e => dispatch({ type: 'SET_TEAM_NAME', side: 'opp', name: e.target.value })}
+                onBlur={e => { if (!e.target.value.trim()) dispatch({ type: 'SET_TEAM_NAME', side: 'opp', name: DEFAULT_TEAM_NAMES.opp }); }} />
+            </label>
+          </div>
+
+          <div className={`rounded-lg px-4 py-3 text-sm ring-1 ${status.valid ? 'bg-emerald-50 text-emerald-900 ring-emerald-200' : 'bg-amber-50 text-amber-900 ring-amber-200'}`}>
+            <div className="font-bold">Active Players: {status.namedCount} (min {REQUIRED_ACTIVE}) {status.valid ? '✓' : ''}</div>
+            <div className="text-xs">
+              {status.valid ? 'Lineup is ready.' :
+                status.unnamed ? `${status.unnamed} active slot${status.unnamed > 1 ? 's are' : ' is'} missing a name.` :
+                  `Activate ${REQUIRED_ACTIVE - activeTotal} more player${REQUIRED_ACTIVE - activeTotal > 1 ? 's' : ''}.`}
+            </div>
+          </div>
+
+          <datalist id="positions">{POSITIONS.map(p => <option key={p} value={p} />)}</datalist>
+
+          <ul className="space-y-2">
+            {state.players.map((p, i) => {
+              const locked = historyIds.has(p.id);
+              const missing = p.active && !p.name.trim();
+              return (
+                <li key={p.id} className="flex items-center gap-2">
+                  <span className="w-5 shrink-0 text-right text-xs text-slate-400">{i + 1}</span>
+                  <button
+                    type="button"
+                    aria-pressed={p.active}
+                    onClick={() => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { active: !p.active } })}
+                    className={`w-[4.5rem] shrink-0 rounded-full px-2 py-1.5 text-xs font-bold transition ${p.active ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-slate-200 text-slate-600 hover:bg-slate-300'}`}
+                  >
+                    {p.active ? 'Active' : 'Bench'}
+                  </button>
+                  <input
+                    className={`${input} min-w-0 flex-1 ${missing ? 'border-rose-400 bg-rose-50' : ''}`}
+                    placeholder="Name (required)"
+                    value={p.name}
+                    maxLength={40}
+                    onChange={e => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { name: e.target.value } })}
+                  />
+                  <input
+                    className={`${input} w-16 shrink-0 uppercase sm:w-20`}
+                    placeholder="Pos"
+                    list="positions"
+                    maxLength={4}
+                    value={p.position}
+                    onChange={e => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { position: e.target.value.toUpperCase() } })}
+                  />
+                  <button
+                    type="button"
+                    disabled={locked}
+                    title={locked ? 'Has recorded stats: bench instead of deleting' : 'Remove player'}
+                    onClick={() => dispatch({ type: 'REMOVE_PLAYER', id: p.id })}
+                    className="shrink-0 rounded-md p-2 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-slate-400"
+                  >
+                    🗑
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+
+          <button type="button" onClick={() => dispatch({ type: 'ADD_PLAYER' })}
+            className="w-full rounded-lg border-2 border-dashed border-slate-300 py-2 text-sm font-semibold text-slate-500 hover:border-blue-400 hover:text-blue-600">
+            + Add Player
+          </button>
+          <p className="text-xs text-slate-400">Positions: OH, MB, S, OPP, L, DS (or anything you like). Players with recorded stats can't be deleted; bench them instead.</p>
+        </div>
+      );
+    }
+
+    function RosterSetupView({ state, status, dispatch, onStartMatch }) {
+      const hasRallies = state.rallies.length > 0;
+      return (
+        <section aria-label="Roster setup" className="mx-auto max-w-2xl py-4 sm:py-6">
+          <div className="anim-pop rounded-2xl bg-white p-6 shadow-sm ring-1 ring-slate-200 sm:p-8">
+            <div className="border-b border-slate-200 pb-4">
+              <h1 className="text-xl font-extrabold tracking-tight text-slate-900">
+                {hasRallies ? 'Fix Active Lineup' : 'Set Up Your Roster'}
+              </h1>
+              <p className="mt-1 text-sm text-slate-500">
+                Enter your team names and make sure at least {REQUIRED_ACTIVE} named players are Active to start tracking the game.
+              </p>
+            </div>
+
+            <div className="mt-5">
+              <RosterFields state={state} status={status} dispatch={dispatch} />
+            </div>
+
+            <div className="mt-6 border-t border-slate-200 pt-4">
+              <button
+                type="button"
+                disabled={!status.valid}
+                onClick={onStartMatch}
+                className="w-full rounded-xl bg-emerald-600 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none"
+              >
+                {status.valid
+                  ? (hasRallies ? 'Continue to Match →' : 'Start Match →')
+                  : `Add at least ${REQUIRED_ACTIVE} active named players to continue`}
+              </button>
+            </div>
+          </div>
+        </section>
+      );
+    }
+
     function RosterDrawer({ open, onClose, state, status, dispatch }) {
       useEffect(() => {
         if (!open) return;
@@ -1109,11 +1748,7 @@
         return () => window.removeEventListener('keydown', h);
       }, [open, onClose]);
 
-      const historyIds = useMemo(() => playerIdsWithHistory(state), [state.rallies, state.currentRally]);
       if (!open) return null;
-
-      const activeTotal = state.players.filter(p => p.active).length;
-      const input = 'rounded-md border border-slate-300 px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500';
 
       return (
         <div className="fixed inset-0 z-50">
@@ -1127,85 +1762,42 @@
               <button type="button" onClick={onClose} aria-label="Close" className="rounded-md p-2 text-slate-500 hover:bg-slate-100">✕</button>
             </div>
 
-            <div className="thin-scroll flex-1 space-y-5 overflow-y-auto px-5 py-4">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <label className="min-w-0 text-xs font-semibold text-slate-600">Our team name
-                  <input className={`${input} mt-1 w-full`} value={state.teamNames.us}
-                    onChange={e => dispatch({ type: 'SET_TEAM_NAME', side: 'us', name: e.target.value })}
-                    onBlur={e => { if (!e.target.value.trim()) dispatch({ type: 'SET_TEAM_NAME', side: 'us', name: DEFAULT_TEAM_NAMES.us }); }} />
-                </label>
-                <label className="min-w-0 text-xs font-semibold text-slate-600">Opponent name
-                  <input className={`${input} mt-1 w-full`} value={state.teamNames.opp}
-                    onChange={e => dispatch({ type: 'SET_TEAM_NAME', side: 'opp', name: e.target.value })}
-                    onBlur={e => { if (!e.target.value.trim()) dispatch({ type: 'SET_TEAM_NAME', side: 'opp', name: DEFAULT_TEAM_NAMES.opp }); }} />
-                </label>
-              </div>
-
-              <div className={`rounded-lg px-4 py-3 text-sm ring-1 ${status.valid ? 'bg-emerald-50 text-emerald-900 ring-emerald-200' : 'bg-amber-50 text-amber-900 ring-amber-200'}`}>
-                <div className="font-bold">Active Players: {status.namedCount} / {REQUIRED_ACTIVE} {status.valid ? '✓' : ''}</div>
-                <div className="text-xs">
-                  {status.valid ? 'Lineup is ready. Action Grid is enabled.' :
-                    activeTotal > REQUIRED_ACTIVE ? `${activeTotal - REQUIRED_ACTIVE} too many active. Bench someone.` :
-                      status.unnamed ? `${status.unnamed} active slot${status.unnamed > 1 ? 's are' : ' is'} missing a name.` :
-                        `Activate ${REQUIRED_ACTIVE - activeTotal} more player${REQUIRED_ACTIVE - activeTotal > 1 ? 's' : ''}.`}
-                </div>
-              </div>
-
-              <datalist id="positions">{POSITIONS.map(p => <option key={p} value={p} />)}</datalist>
-
-              <ul className="space-y-2">
-                {state.players.map((p, i) => {
-                  const locked = historyIds.has(p.id);
-                  const missing = p.active && !p.name.trim();
-                  return (
-                    <li key={p.id} className="flex items-center gap-2">
-                      <span className="w-5 shrink-0 text-right text-xs text-slate-400">{i + 1}</span>
-                      <button
-                        type="button"
-                        aria-pressed={p.active}
-                        onClick={() => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { active: !p.active } })}
-                        className={`w-[4.5rem] shrink-0 rounded-full px-2 py-1.5 text-xs font-bold transition ${p.active ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-slate-200 text-slate-600 hover:bg-slate-300'}`}
-                      >
-                        {p.active ? 'Active' : 'Bench'}
-                      </button>
-                      <input
-                        className={`${input} min-w-0 flex-1 ${missing ? 'border-rose-400 bg-rose-50' : ''}`}
-                        placeholder="Name (required)"
-                        value={p.name}
-                        maxLength={40}
-                        onChange={e => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { name: e.target.value } })}
-                      />
-                      <input
-                        className={`${input} w-16 shrink-0 uppercase sm:w-20`}
-                        placeholder="Pos"
-                        list="positions"
-                        maxLength={4}
-                        value={p.position}
-                        onChange={e => dispatch({ type: 'UPDATE_PLAYER', id: p.id, patch: { position: e.target.value.toUpperCase() } })}
-                      />
-                      <button
-                        type="button"
-                        disabled={locked}
-                        title={locked ? 'Has recorded stats: bench instead of deleting' : 'Remove player'}
-                        onClick={() => dispatch({ type: 'REMOVE_PLAYER', id: p.id })}
-                        className="shrink-0 rounded-md p-2 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-slate-400"
-                      >
-                        🗑
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-
-              <button type="button" onClick={() => dispatch({ type: 'ADD_PLAYER' })}
-                className="w-full rounded-lg border-2 border-dashed border-slate-300 py-2 text-sm font-semibold text-slate-500 hover:border-blue-400 hover:text-blue-600">
-                + Add Player
-              </button>
-              <p className="text-xs text-slate-400">Positions: OH, MB, S, OPP, L, DS (or anything you like). Players with recorded stats can't be deleted; bench them instead.</p>
+            <div className="thin-scroll flex-1 overflow-y-auto px-5 py-4">
+              <RosterFields state={state} status={status} dispatch={dispatch} />
             </div>
 
             <div className="border-t border-slate-200 px-5 py-3">
               <button type="button" onClick={onClose} className="w-full rounded-lg bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">Done</button>
+            </div>
+          </aside>
+        </div>
+      );
+    }
+
+    function StatsDrawer({ open, onClose, table, teamNames, score, rallies, playersById, showToast }) {
+      useEffect(() => {
+        if (!open) return;
+        const h = e => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('keydown', h);
+        return () => window.removeEventListener('keydown', h);
+      }, [open, onClose]);
+
+      if (!open) return null;
+
+      return (
+        <div className="fixed inset-0 z-50">
+          <div className="anim-fade absolute inset-0 bg-slate-900/50" onClick={onClose} />
+          <aside role="dialog" aria-label="Stats and rally history" className="anim-slide absolute inset-y-0 right-0 flex w-full max-w-[min(64rem,96vw)] flex-col overflow-hidden bg-slate-100 shadow-2xl">
+            <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-5 py-3.5">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">Stats &amp; Rally History</h2>
+                <p className="text-xs text-slate-500">Video keeps playing behind this drawer. Close anytime to keep tracking.</p>
+              </div>
+              <button type="button" onClick={onClose} aria-label="Close" className="rounded-md p-2 text-slate-500 hover:bg-slate-100">✕</button>
+            </div>
+            <div className="thin-scroll flex-1 space-y-4 overflow-y-auto p-4">
+              <StatsSection table={table} teamNames={teamNames} score={score} rallyCount={rallies.length} showToast={showToast} />
+              <RallyHistory rallies={rallies} playersById={playersById} teamNames={teamNames} />
             </div>
           </aside>
         </div>
@@ -1259,16 +1851,21 @@
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed && parsed.mode === 'google' && parsed.user && parsed.user.sub) {
-            return { mode: 'google', user: parsed.user, accessToken: null };
+            if (parsed.idToken && !isJwtExpired(parsed.idToken)) {
+              return { mode: 'google', user: parsed.user, idToken: parsed.idToken };
+            }
+            // Legacy session (no JWT) or expired JWT: require a fresh Google Sign-In
+            // instead of silently skipping cloud sync.
+            return { mode: 'landing', user: null, idToken: null };
           }
         }
         if (sessionStorage.getItem(GUEST_SESSION_KEY) === '1') {
-          return { mode: 'guest', user: null, accessToken: null };
+          return { mode: 'guest', user: null, idToken: null };
         }
       } catch (e) {
         console.warn('Could not load auth session.', e);
       }
-      return { mode: 'landing', user: null, accessToken: null };
+      return { mode: 'landing', user: null, idToken: null };
     }
 
     function GoogleIcon() {
@@ -1283,12 +1880,11 @@
     }
 
     function LandingPage({ onGoogleLogin, onContinueGuest }) {
-      const [loading, setLoading] = useState(false);
       const [error, setError] = useState(null);
-      const tokenClientRef = useRef(null);
+      const [gisReady, setGisReady] = useState(false);
+      const btnContainerRef = useRef(null);
 
-      const handleGoogleSignIn = () => {
-        setError(null);
+      useEffect(() => {
         if (window.location.protocol === 'file:') {
           setError('Google Sign-In cannot run from a file:// URL. Serve this folder over localhost (e.g. "python3 -m http.server 8000" and open http://localhost:8000), or continue as a guest.');
           return;
@@ -1297,60 +1893,66 @@
           setError('Google OAuth Client ID is not configured yet. Update GOOGLE_OAUTH_CONFIG.clientId in index.html, or continue as a guest.');
           return;
         }
-        const oauth2 = window.google?.accounts?.oauth2;
-        if (!oauth2) {
-          setError('Google Sign-In is still loading or unavailable (check your internet connection).');
-          return;
-        }
 
-        setLoading(true);
-        try {
-          if (!tokenClientRef.current) {
-            tokenClientRef.current = oauth2.initTokenClient({
+        let cancelled = false;
+        let attempts = 0;
+
+        const initGis = () => {
+          if (cancelled) return true;
+          const idApi = window.google?.accounts?.id;
+          if (!idApi || !btnContainerRef.current) return false;
+          try {
+            idApi.initialize({
               client_id: GOOGLE_OAUTH_CONFIG.clientId,
-              scope: GOOGLE_OAUTH_CONFIG.scopes,
-              callback: async (tokenResponse) => {
-                if (!tokenResponse || tokenResponse.error || !tokenResponse.access_token) {
-                  setLoading(false);
-                  setError(tokenResponse?.error_description || tokenResponse?.error || 'Google sign-in did not complete.');
+              callback: (response) => {
+                const credential = response?.credential;
+                const payload = decodeJwtPayload(credential);
+                if (!credential || !payload || !payload.sub) {
+                  setError('Google sign-in did not return a valid ID token. Please try again.');
                   return;
                 }
-                try {
-                  const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-                    headers: { Authorization: `Bearer ${tokenResponse.access_token}` },
-                  });
-                  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                  const profile = await res.json();
-                  setLoading(false);
-                  onGoogleLogin({
-                    user: {
-                      sub: String(profile.sub || ''),
-                      name: String(profile.name || ''),
-                      email: String(profile.email || ''),
-                      picture: String(profile.picture || ''),
-                    },
-                    accessToken: tokenResponse.access_token,
-                  });
-                } catch (err) {
-                  console.error('Failed to fetch Google user profile', err);
-                  setLoading(false);
-                  setError('Signed in with Google, but could not load your profile. Please try again.');
-                }
-              },
-              error_callback: (err) => {
-                setLoading(false);
-                if (err?.type === 'popup_closed') return;
-                setError(err?.message || 'Google sign-in popup was blocked or failed to open.');
+                onGoogleLogin({
+                  user: {
+                    sub: String(payload.sub),
+                    name: String(payload.name || ''),
+                    email: String(payload.email || ''),
+                    picture: String(payload.picture || ''),
+                  },
+                  idToken: credential,
+                });
               },
             });
+            btnContainerRef.current.innerHTML = '';
+            idApi.renderButton(btnContainerRef.current, {
+              theme: 'outline',
+              size: 'large',
+              text: 'continue_with',
+              shape: 'pill',
+              width: 320,
+            });
+            setGisReady(true);
+            return true;
+          } catch (err) {
+            console.error('Google Identity Services init error', err);
+            setError('Could not initialize Google Sign-In. Check your OAuth Client ID and Authorized JavaScript origins.');
+            return true;
           }
-          tokenClientRef.current.requestAccessToken({ prompt: 'select_account' });
-        } catch (err) {
-          console.error('Google OAuth init error', err);
-          setLoading(false);
-          setError('Could not start Google sign-in. Check your OAuth Client ID and Authorized JavaScript origins.');
+        };
+
+        if (!initGis()) {
+          const timer = setInterval(() => {
+            attempts += 1;
+            if (initGis() || attempts >= 40) {
+              clearInterval(timer);
+              if (!cancelled && !window.google?.accounts?.id) {
+                setError('Google Sign-In is unavailable (check your internet connection).');
+              }
+            }
+          }, 150);
+          return () => { cancelled = true; clearInterval(timer); };
         }
-      };
+        return () => { cancelled = true; };
+      }, [onGoogleLogin]);
 
       return (
         <div className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-slate-950 px-4 py-12 text-white">
@@ -1383,21 +1985,17 @@
             </div>
 
             <div className="mt-6 flex flex-col items-center">
-              <button
-                type="button"
-                disabled={loading}
-                onClick={handleGoogleSignIn}
-                className="flex w-full items-center justify-center gap-3 rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-800 shadow-sm transition hover:border-slate-400 hover:bg-slate-50 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                <GoogleIcon />
-                <span>{loading ? 'Signing in with Google…' : 'Continue with Google'}</span>
-              </button>
+              <div className="flex min-h-[44px] w-full flex-col items-center justify-center">
+                {!gisReady && !error && (
+                  <span className="text-xs text-slate-400">Loading Google Sign-In…</span>
+                )}
+                <div ref={btnContainerRef} className="flex justify-center" />
+              </div>
 
               <button
                 type="button"
-                disabled={loading}
                 onClick={onContinueGuest}
-                className="mt-4 text-sm font-medium text-slate-500 underline-offset-4 transition hover:text-slate-800 hover:underline disabled:opacity-50"
+                className="mt-4 text-sm font-medium text-slate-500 underline-offset-4 transition hover:text-slate-800 hover:underline"
               >
                 Continue as guest
               </button>
@@ -1421,6 +2019,24 @@
        User Games Storage & Dashboard
        ============================================================ */
     const userGamesKey = sub => `vbst.games.v1.${sub}`;
+    const userGameGroupsKey = sub => `vbst.gameGroups.v1.${sub}`;
+    const userTournamentsKey = sub => `vbst.tournaments.v1.${sub}`;
+
+    function loadJsonList(key) {
+      try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+
+    function saveJsonList(key, items) {
+      try { localStorage.setItem(key, JSON.stringify(items)); }
+      catch (e) { console.error('Failed to save list', key, e); }
+    }
 
     function sanitizeMatchState(s) {
       const d = defaultState();
@@ -1439,6 +2055,7 @@
           : [],
         currentRally: Array.isArray(s.currentRally) ? s.currentRally.filter(isValidAction) : [],
         video: { ...d.video, ...(s.video || {}) },
+        completed: !!s.completed,
       };
     }
 
@@ -1453,6 +2070,8 @@
           .filter(g => g && g.id)
           .map(g => ({
             id: String(g.id),
+            gameId: g.gameId || null,
+            tournamentId: g.tournamentId || null,
             createdAt: Number(g.createdAt) || Date.now(),
             updatedAt: Number(g.updatedAt) || Number(g.createdAt) || Date.now(),
             state: sanitizeMatchState(g.state),
@@ -1497,11 +2116,16 @@
 
     function parseHashRoute() {
       const h = (window.location.hash || '').replace(/^#/, '');
-      if (h === '/dashboard' || h.startsWith('/dashboard?')) return { page: 'dashboard', gameId: null };
+      if (h === '/dashboard' || h.startsWith('/dashboard?')) return { page: 'dashboard', id: null };
+      const setMatch = h.match(/^\/set\/([^/?#]+)/);
+      if (setMatch) return { page: 'set', id: decodeURIComponent(setMatch[1]) };
+      if (h === '/set') return { page: 'set', id: null };
+      const tournMatch = h.match(/^\/tournament\/([^/?#]+)/);
+      if (tournMatch) return { page: 'tournament', id: decodeURIComponent(tournMatch[1]) };
       const gameMatch = h.match(/^\/game\/([^/?#]+)/);
-      if (gameMatch) return { page: 'game', gameId: decodeURIComponent(gameMatch[1]) };
-      if (h === '/game') return { page: 'game', gameId: null };
-      return { page: 'root', gameId: null };
+      if (gameMatch) return { page: 'game', id: decodeURIComponent(gameMatch[1]) };
+      if (h === '/game') return { page: 'set', id: null };
+      return { page: 'root', id: null };
     }
 
     function setHashRoute(path) {
@@ -1511,8 +2135,7 @@
       }
     }
 
-    function GameCard({ game, onOpen, onDelete }) {
-      const [confirmDelete, setConfirmDelete] = useState(false);
+    function GameCard({ game, onOpen, selected = false, onToggleSelect, onRemoveFromFolder, removeLabel, contextLabel }) {
       const summary = useMemo(() => summarizeGame(game), [game]);
       const teamNames = game.state?.teamNames || DEFAULT_TEAM_NAMES;
       const usWinning = summary.us > summary.opp;
@@ -1524,14 +2147,34 @@
           role="button"
           tabIndex={0}
           onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(game.id); } }}
-          className="group flex cursor-pointer flex-col justify-between rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200 transition hover:-translate-y-0.5 hover:shadow-md hover:ring-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          className={`group relative flex cursor-pointer flex-col justify-between rounded-2xl p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+            selected
+              ? 'bg-emerald-50/50 ring-2 ring-emerald-500'
+              : 'bg-white ring-1 ring-slate-200 hover:ring-slate-300'
+          }`}
         >
           <div>
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
-              <span>{formatGameDate(game.updatedAt || game.createdAt)}</span>
-              <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-600">
-                {summary.rallies} {summary.rallies === 1 ? 'rally' : 'rallies'}
-              </span>
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                {contextLabel !== undefined && (
+                  <div className="min-h-[1.25rem] truncate text-sm font-bold text-slate-900" title={contextLabel || undefined}>
+                    {contextLabel}
+                  </div>
+                )}
+                <div className={`text-xs text-slate-400 ${contextLabel !== undefined ? 'mt-0.5' : ''}`}>
+                  {formatGameDate(game.updatedAt || game.createdAt)}
+                </div>
+              </div>
+              {onToggleSelect && (
+                <input
+                  type="checkbox"
+                  checked={selected}
+                  aria-label="Select set"
+                  onClick={e => e.stopPropagation()}
+                  onChange={() => onToggleSelect(game.id)}
+                  className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer rounded border-slate-300 text-emerald-600 accent-emerald-600 focus:ring-emerald-500"
+                />
+              )}
             </div>
 
             <div className="mt-4 flex items-center justify-between gap-3">
@@ -1582,33 +2225,15 @@
 
           <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
             <span className="text-xs font-semibold text-emerald-700 group-hover:text-emerald-600">
-              Open game →
+              Open set →
             </span>
-            {confirmDelete ? (
-              <div className="flex items-center gap-1.5" onClick={e => e.stopPropagation()}>
-                <button
-                  type="button"
-                  onClick={() => onDelete(game.id)}
-                  className="rounded-md bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-700"
-                >
-                  Delete
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(false)}
-                  className="rounded-md px-2 py-1 text-[11px] font-semibold text-slate-500 hover:bg-slate-100"
-                >
-                  Cancel
-                </button>
-              </div>
-            ) : (
+            {onRemoveFromFolder && (
               <button
                 type="button"
-                title="Delete game"
-                onClick={e => { e.stopPropagation(); setConfirmDelete(true); }}
-                className="rounded-md px-2 py-1 text-xs text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
+                onClick={e => { e.stopPropagation(); onRemoveFromFolder(game.id); }}
+                className="rounded-md px-2 py-1 text-xs text-slate-400 transition hover:bg-amber-50 hover:text-amber-700"
               >
-                Delete
+                {removeLabel || 'Ungroup'}
               </button>
             )}
           </div>
@@ -1616,7 +2241,588 @@
       );
     }
 
-    function DashboardPage({ user, games, onNewGame, onOpenGame, onDeleteGame, onSignOut }) {
+    function FolderCard({ kind, item, sets, gamesCount = 0, onOpen, selected = false, onToggleSelect, onRemoveFromFolder, removeLabel }) {
+      const isTourn = kind === 'tournament';
+      const totalRallies = useMemo(
+        () => sets.reduce((sum, s) => sum + (s.state?.rallies?.length || 0), 0),
+        [sets]
+      );
+      const badgeText = isTourn
+        ? `${gamesCount} ${gamesCount === 1 ? 'game' : 'games'} · ${sets.length} ${sets.length === 1 ? 'set' : 'sets'}`
+        : `${sets.length} ${sets.length === 1 ? 'set' : 'sets'}`;
+
+      return (
+        <article
+          onClick={() => onOpen(kind, item.id)}
+          role="button"
+          tabIndex={0}
+          onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(kind, item.id); } }}
+          className={`group flex cursor-pointer flex-col justify-between rounded-2xl p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md focus:outline-none focus:ring-2 ${
+            selected
+              ? isTourn
+                ? 'bg-gradient-to-br from-amber-100/70 to-amber-50/40 ring-2 ring-amber-500 focus:ring-amber-500'
+                : 'bg-gradient-to-br from-sky-100/70 to-sky-50/40 ring-2 ring-sky-500 focus:ring-sky-500'
+              : isTourn
+                ? 'bg-gradient-to-br from-amber-50/70 to-white ring-1 ring-amber-200 hover:ring-amber-300 focus:ring-amber-500'
+                : 'bg-gradient-to-br from-sky-50/70 to-white ring-1 ring-sky-200 hover:ring-sky-300 focus:ring-sky-500'
+          }`}
+        >
+          <div>
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wide ${
+                isTourn ? 'bg-amber-100 text-amber-800' : 'bg-sky-100 text-sky-800'
+              }`}>
+                {isTourn ? 'Tournament' : 'Game'}
+              </span>
+              <div className="flex items-center gap-2">
+                <span className="rounded-full bg-white/80 px-2 py-0.5 font-medium text-slate-600 ring-1 ring-slate-200">
+                  {badgeText}
+                </span>
+                {onToggleSelect && (
+                  <input
+                    type="checkbox"
+                    checked={selected}
+                    aria-label={`Select ${isTourn ? 'tournament' : 'game'}`}
+                    onClick={e => e.stopPropagation()}
+                    onChange={() => onToggleSelect(item.id)}
+                    className={`h-4 w-4 shrink-0 cursor-pointer rounded border-slate-300 ${
+                      isTourn
+                        ? 'text-amber-600 accent-amber-600 focus:ring-amber-500'
+                        : 'text-sky-600 accent-sky-600 focus:ring-sky-500'
+                    }`}
+                  />
+                )}
+              </div>
+            </div>
+
+            <div className="mt-4 flex items-start gap-3">
+              <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-2xl ${
+                isTourn ? 'bg-amber-100/80' : 'bg-sky-100/80'
+              }`} aria-hidden="true">
+                {isTourn ? '🏆' : '📁'}
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="truncate text-base font-bold text-slate-900" title={item.name}>
+                  {item.name || (isTourn ? 'Untitled Tournament' : 'Untitled Game')}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {item.date || formatGameDate(item.updatedAt || item.createdAt)}
+                  {totalRallies > 0 ? ` · ${totalRallies} ${totalRallies === 1 ? 'rally' : 'rallies'}` : ''}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-5 flex items-center justify-between border-t border-slate-200/70 pt-3">
+            <span className={`text-xs font-semibold ${isTourn ? 'text-amber-800 group-hover:text-amber-700' : 'text-sky-700 group-hover:text-sky-600'}`}>
+              Open {isTourn ? 'tournament' : 'game'} →
+            </span>
+            {onRemoveFromFolder && (
+              <button
+                type="button"
+                onClick={e => { e.stopPropagation(); onRemoveFromFolder(item.id); }}
+                className="rounded-md px-2 py-1 text-xs text-slate-400 transition hover:bg-amber-50 hover:text-amber-700"
+              >
+                {removeLabel || 'Remove'}
+              </button>
+            )}
+          </div>
+        </article>
+      );
+    }
+
+    function ConfirmDeleteModal({ setCount, gameCount, tournamentCount, onClose, onConfirm }) {
+      const [text, setText] = useState('');
+      const isConfirmed = text.trim().toLowerCase() === 'delete';
+
+      useEffect(() => {
+        const onKeyDown = e => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [onClose]);
+
+      const parts = [];
+      if (setCount > 0) parts.push(`${setCount} ${setCount === 1 ? 'set' : 'sets'}`);
+      if (gameCount > 0) parts.push(`${gameCount} ${gameCount === 1 ? 'game' : 'games'}`);
+      if (tournamentCount > 0) parts.push(`${tournamentCount} ${tournamentCount === 1 ? 'tournament' : 'tournaments'}`);
+      const summary = parts.join(', ');
+      const hasFolders = gameCount > 0 || tournamentCount > 0;
+
+      const handleSubmit = e => {
+        e.preventDefault();
+        if (!isConfirmed) return;
+        onConfirm();
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-[2px]" onClick={onClose}>
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl ring-1 ring-slate-200" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="confirm-delete-title">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 id="confirm-delete-title" className="text-lg font-bold text-slate-900">
+                  Delete {summary}?
+                </h2>
+                <p className="mt-1 text-xs text-slate-500">
+                  {setCount > 0 && 'Selected sets will be permanently deleted and cannot be undone. '}
+                  {hasFolders && 'Selected game/tournament folders will be removed and their sets kept.'}
+                </p>
+              </div>
+              <button type="button" onClick={onClose} aria-label="Close" className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600">✕</button>
+            </div>
+
+            <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+              <div>
+                <label htmlFor="confirm-delete-input" className="block text-xs font-semibold text-slate-700">
+                  Type <span className="font-mono font-bold text-rose-600">delete</span> to confirm
+                </label>
+                <input
+                  id="confirm-delete-input"
+                  type="text"
+                  autoFocus
+                  autoComplete="off"
+                  value={text}
+                  onChange={e => setText(e.target.value)}
+                  placeholder="delete"
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-rose-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={onClose} className="rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100">
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!isConfirmed}
+                  className="rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Delete {summary}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      );
+    }
+
+    function GroupSetsModal({ mode, itemKind = 'set', selectedCount, existingItems, tournaments = null, onClose, onConfirmExisting, onConfirmNew }) {
+      const isTourn = mode === 'tournament';
+      const isGameItem = itemKind === 'game';
+      const useTwoStep = !isTourn && Array.isArray(tournaments);
+      const itemLabel = selectedCount === 1 ? (isGameItem ? 'game' : 'set') : (isGameItem ? 'games' : 'sets');
+      const [name, setName] = useState('');
+      const [date, setDate] = useState('');
+      const [selectedTournFilter, setSelectedTournFilter] = useState('');
+      const [selectedId, setSelectedId] = useState('');
+
+      const filteredGames = useMemo(() => {
+        if (!useTwoStep) return existingItems;
+        if (!selectedTournFilter) return existingItems.filter(g => !g.tournamentId);
+        return existingItems.filter(g => g.tournamentId === selectedTournFilter);
+      }, [useTwoStep, selectedTournFilter, existingItems]);
+
+      const handleTournChange = (val) => {
+        setSelectedTournFilter(val);
+        setSelectedId('');
+      };
+
+      const handleCreate = (e) => {
+        e.preventDefault();
+        const trimmed = name.trim();
+        if (!trimmed) return;
+        onConfirmNew({ name: trimmed, date: date.trim() });
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs" onClick={onClose}>
+          <div className="anim-pop w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl" onClick={e => e.stopPropagation()}>
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">
+                  Add {selectedCount} {itemLabel} to {isTourn ? 'Tournament' : 'Game'}
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Selected {isGameItem ? 'games' : 'sets'} will move inside this {isTourn ? 'tournament' : 'game'} folder on your dashboard.
+                </p>
+              </div>
+              <button type="button" onClick={onClose} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label="Close">
+                ✕
+              </button>
+            </div>
+
+            {existingItems.length > 0 && (
+              <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                {useTwoStep ? (
+                  <div className="space-y-2.5">
+                    <div>
+                      <label className="text-xs font-semibold text-slate-700">Tournament</label>
+                      <select
+                        value={selectedTournFilter}
+                        onChange={e => handleTournChange(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                      >
+                        <option value="">Select a tournament…</option>
+                        {tournaments.filter(t => existingItems.some(g => g.tournamentId === t.id)).map(t => (
+                          <option key={t.id} value={t.id}>{t.name || 'Untitled Tournament'}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-xs font-semibold text-slate-700">Game</label>
+                      <div className="mt-1 flex gap-2">
+                        <select
+                          value={selectedId}
+                          disabled={filteredGames.length === 0}
+                          onChange={e => setSelectedId(e.target.value)}
+                          className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
+                        >
+                          {filteredGames.length === 0 ? (
+                            <option value="">No ungrouped games</option>
+                          ) : (
+                            <>
+                              <option value="">Select a game…</option>
+                              {filteredGames.map(it => (
+                                <option key={it.id} value={it.id}>{it.name || 'Untitled'}</option>
+                              ))}
+                            </>
+                          )}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!selectedId}
+                          onClick={() => onConfirmExisting(selectedId)}
+                          className="shrink-0 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+                        >
+                          Move
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <label className="text-xs font-semibold text-slate-700">
+                      Add to existing {isTourn ? 'tournament' : 'game'}
+                    </label>
+                    <div className="mt-2 flex gap-2">
+                      <select
+                        value={selectedId}
+                        onChange={e => setSelectedId(e.target.value)}
+                        className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                      >
+                        <option value="">Select {isTourn ? 'a tournament' : 'a game'}…</option>
+                        {existingItems.map(it => (
+                          <option key={it.id} value={it.id}>{it.name || 'Untitled'}</option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!selectedId}
+                        onClick={() => onConfirmExisting(selectedId)}
+                        className="shrink-0 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+                      >
+                        Move
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            <form onSubmit={handleCreate} className="mt-4 space-y-3">
+              <div>
+                <label className="text-xs font-semibold text-slate-700">
+                  Or create new {isTourn ? 'tournament' : 'game'}
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={name}
+                  onChange={e => setName(e.target.value)}
+                  placeholder={isTourn ? 'e.g. Spring Open 2026' : 'e.g. vs. East High'}
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                />
+              </div>
+              {isTourn && (
+                <div>
+                  <label className="text-xs font-semibold text-slate-700">Date (optional)</label>
+                  <input
+                    type="date"
+                    value={date}
+                    onChange={e => setDate(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  />
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={onClose} className="rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100">
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!name.trim()}
+                  className={`rounded-lg px-4 py-2 text-xs font-semibold text-white shadow-sm disabled:opacity-40 ${
+                    isTourn ? 'bg-amber-600 hover:bg-amber-500' : 'bg-sky-600 hover:bg-sky-500'
+                  }`}
+                >
+                  Create & Add
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      );
+    }
+
+    function CreateFolderModal({ mode, insideTournamentName, onClose, onConfirm }) {
+      const isTourn = mode === 'tournament';
+      const [name, setName] = useState('');
+      const [date, setDate] = useState('');
+
+      useEffect(() => {
+        const onKeyDown = e => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [onClose]);
+
+      const handleSubmit = (e) => {
+        e.preventDefault();
+        const trimmed = name.trim();
+        if (!trimmed) return;
+        onConfirm({ name: trimmed, date: date.trim() });
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs" onClick={onClose}>
+          <div className="anim-pop w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">
+                  New {isTourn ? 'Tournament' : 'Game'}
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {!isTourn && insideTournamentName
+                    ? `This game will be created inside ${insideTournamentName}.`
+                    : `Create a new ${isTourn ? 'tournament' : 'game'} folder to organize your sets.`}
+                </p>
+              </div>
+              <button type="button" onClick={onClose} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label="Close">
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+              <div>
+                <label className="text-xs font-semibold text-slate-700">
+                  {isTourn ? 'Tournament' : 'Game'} name
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={name}
+                  onChange={e => setName(e.target.value)}
+                  placeholder={isTourn ? 'e.g. Spring Open 2026' : 'e.g. vs. East High'}
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                />
+              </div>
+              {isTourn && (
+                <div>
+                  <label className="text-xs font-semibold text-slate-700">Date (optional)</label>
+                  <input
+                    type="date"
+                    value={date}
+                    onChange={e => setDate(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  />
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={onClose} className="rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100">
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!name.trim()}
+                  className={`rounded-lg px-4 py-2 text-xs font-semibold text-white shadow-sm disabled:opacity-40 ${
+                    isTourn ? 'bg-amber-600 hover:bg-amber-500' : 'bg-sky-600 hover:bg-sky-500'
+                  }`}
+                >
+                  Create {isTourn ? 'Tournament' : 'Game'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      );
+    }
+
+    function DashboardPage({
+      user,
+      sets,
+      gameGroups,
+      tournaments,
+      openFolder,
+      onSetOpenFolder,
+      onNewGame,
+      onCreateGameGroup,
+      onCreateTournament,
+      onOpenGame,
+      onBulkDelete,
+      onAssignSetsToGame,
+      onAssignSetsToTournament,
+      onAssignGamesToTournament,
+      onRemoveSetFromGame,
+      onRemoveSetFromTournament,
+      onRemoveGameFromTournament,
+      onSignOut,
+    }) {
+      const [filter, setFilter] = useState('all'); // 'all' | 'sets' | 'games' | 'tournaments'
+      const [selectedKeys, setSelectedKeys] = useState(() => new Set());
+      const [groupModal, setGroupModal] = useState(null); // null | 'game' | 'tournament'
+      const [createModal, setCreateModal] = useState(null); // null | 'game' | 'tournament'
+      const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+      const setOpenFolder = onSetOpenFolder;
+
+      const toggleSelect = (kind, id) => {
+        const key = `${kind}:${id}`;
+        setSelectedKeys(prev => {
+          const next = new Set(prev);
+          if (next.has(key)) next.delete(key);
+          else next.add(key);
+          return next;
+        });
+      };
+
+      const clearSelection = () => setSelectedKeys(new Set());
+
+      const { selectedSetIds, selectedGameIds, selectedTournamentIds } = useMemo(() => {
+        const setIds = [];
+        const gameIds = [];
+        const tournamentIds = [];
+        selectedKeys.forEach(key => {
+          if (key.startsWith('set:')) setIds.push(key.slice(4));
+          else if (key.startsWith('game:')) gameIds.push(key.slice(5));
+          else if (key.startsWith('tournament:')) tournamentIds.push(key.slice(11));
+        });
+        return { selectedSetIds: setIds, selectedGameIds: gameIds, selectedTournamentIds: tournamentIds };
+      }, [selectedKeys]);
+
+      const gamesById = useMemo(() => new Map(gameGroups.map(g => [g.id, g])), [gameGroups]);
+      const tournamentsById = useMemo(() => new Map(tournaments.map(t => [t.id, t])), [tournaments]);
+
+      const getSetContext = (s) => {
+        const game = s.gameId ? gamesById.get(s.gameId) : null;
+        const tournamentId = s.tournamentId || game?.tournamentId || null;
+        const tournament = tournamentId ? tournamentsById.get(tournamentId) : null;
+        return {
+          game,
+          tournament,
+          label: [tournament?.name, game?.name].filter(Boolean).join(', '),
+        };
+      };
+
+      const onlySetsSelected = selectedSetIds.length > 0 && selectedGameIds.length === 0 && selectedTournamentIds.length === 0;
+      const onlyGamesSelected = selectedGameIds.length > 0 && selectedSetIds.length === 0 && selectedTournamentIds.length === 0;
+      const selectedSets = useMemo(
+        () => selectedSetIds.map(id => sets.find(s => s.id === id)).filter(Boolean),
+        [selectedSetIds, sets]
+      );
+      const selectedGames = useMemo(
+        () => selectedGameIds.map(id => gamesById.get(id)).filter(Boolean),
+        [selectedGameIds, gamesById]
+      );
+      const anySelectedHasGame = selectedSets.some(s => Boolean(s.gameId));
+      const anySelectedHasTournament = selectedSets.some(s => {
+        const game = s.gameId ? gamesById.get(s.gameId) : null;
+        return Boolean(s.tournamentId || game?.tournamentId);
+      });
+      const anySelectedGameHasTournament = selectedGames.some(g => Boolean(g.tournamentId));
+
+      const ungroupedSets = useMemo(
+        () => sets.filter(s => !s.gameId && !s.tournamentId),
+        [sets]
+      );
+      const topLevelGames = useMemo(
+        () => gameGroups.filter(g => !g.tournamentId),
+        [gameGroups]
+      );
+
+      const activeFolder = useMemo(() => {
+        if (!openFolder) return null;
+        if (openFolder.kind === 'game') {
+          const item = gameGroups.find(g => g.id === openFolder.id);
+          if (!item) return null;
+          return { kind: 'game', item, sets: sets.filter(s => s.gameId === item.id) };
+        }
+        const item = tournaments.find(t => t.id === openFolder.id);
+        if (!item) return null;
+        const tGames = gameGroups.filter(g => g.tournamentId === item.id);
+        const tSets = sets.filter(s => s.tournamentId === item.id && !s.gameId);
+        return { kind: 'tournament', item, games: tGames, sets: tSets };
+      }, [openFolder, gameGroups, tournaments, sets]);
+
+      const counts = {
+        all: tournaments.length + topLevelGames.length + ungroupedSets.length,
+        sets: sets.length,
+        games: gameGroups.length,
+        tournaments: tournaments.length,
+      };
+
+      const handleConfirmExisting = (targetId) => {
+        const insideTournamentId = activeFolder?.kind === 'tournament' ? activeFolder.item.id : null;
+        if (groupModal === 'game') onAssignSetsToGame(selectedSetIds, { gameId: targetId, tournamentId: insideTournamentId });
+        else if (groupModal === 'tournament') {
+          if (onlyGamesSelected) onAssignGamesToTournament(selectedGameIds, { tournamentId: targetId });
+          else onAssignSetsToTournament(selectedSetIds, { tournamentId: targetId });
+        }
+        clearSelection();
+        setGroupModal(null);
+      };
+
+      const handleConfirmNew = ({ name, date }) => {
+        const insideTournamentId = activeFolder?.kind === 'tournament' ? activeFolder.item.id : null;
+        if (groupModal === 'game') onAssignSetsToGame(selectedSetIds, { name, tournamentId: insideTournamentId });
+        else if (groupModal === 'tournament') {
+          if (onlyGamesSelected) onAssignGamesToTournament(selectedGameIds, { name, date });
+          else onAssignSetsToTournament(selectedSetIds, { name, date });
+        }
+        clearSelection();
+        setGroupModal(null);
+      };
+
+      const handleConfirmDelete = () => {
+        onBulkDelete({
+          setIds: selectedSetIds,
+          gameIds: selectedGameIds,
+          tournamentIds: selectedTournamentIds,
+        });
+        clearSelection();
+        setDeleteModalOpen(false);
+      };
+
+      const handleOpenFolder = (kind, id) => {
+        clearSelection();
+        setOpenFolder({ kind, id });
+      };
+
+      const handleBackFromFolder = () => {
+        clearSelection();
+        if (activeFolder?.kind === 'game' && activeFolder.item.tournamentId) {
+          const parentTourn = tournaments.find(t => t.id === activeFolder.item.tournamentId);
+          if (parentTourn) {
+            setOpenFolder({ kind: 'tournament', id: parentTourn.id });
+            return;
+          }
+        }
+        setOpenFolder(null);
+      };
+
+      const filterBtns = [
+        { key: 'all', label: 'All', count: counts.all },
+        { key: 'sets', label: 'Sets', count: counts.sets },
+        { key: 'games', label: 'Games', count: counts.games },
+        { key: 'tournaments', label: 'Tournaments', count: counts.tournaments },
+      ];
+
       return (
         <div className="min-h-screen bg-slate-100 text-slate-900">
           <header className="sticky top-0 z-30 bg-slate-900 text-white shadow-lg">
@@ -1628,15 +2834,109 @@
                 </span>
               </div>
 
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={onNewGame}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-[0.99]"
-                >
-                  <span className="text-sm leading-none" aria-hidden="true">+</span>
-                  <span>New Game</span>
-                </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedKeys.size > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-1">
+                    <span className="px-1 text-xs font-semibold text-emerald-300">
+                      {selectedKeys.size} selected
+                    </span>
+                    {onlySetsSelected && activeFolder?.kind !== 'game' && !anySelectedHasGame && (
+                      <button
+                        type="button"
+                        onClick={() => setGroupModal('game')}
+                        className="rounded-lg bg-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500"
+                      >
+                        Add to Game
+                      </button>
+                    )}
+                    {((onlySetsSelected && activeFolder?.kind !== 'tournament' && activeFolder?.kind !== 'game' && !anySelectedHasTournament) ||
+                      (onlyGamesSelected && activeFolder?.kind !== 'tournament' && !anySelectedGameHasTournament)) && (
+                      <button
+                        type="button"
+                        onClick={() => setGroupModal('tournament')}
+                        className="rounded-lg bg-amber-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-500"
+                      >
+                        Add to Tournament
+                      </button>
+                    )}
+                    {onlySetsSelected && selectedSets.every(s => Boolean(s.gameId)) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          selectedSetIds.forEach(id => onRemoveSetFromGame(id));
+                          clearSelection();
+                        }}
+                        className="rounded-lg bg-slate-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-500"
+                      >
+                        Remove from Game
+                      </button>
+                    )}
+                    {((onlyGamesSelected && selectedGames.every(g => Boolean(g.tournamentId))) ||
+                      (onlySetsSelected && selectedSets.every(s => Boolean(s.tournamentId) && !s.gameId))) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onlyGamesSelected) selectedGameIds.forEach(id => onRemoveGameFromTournament(id));
+                          else selectedSetIds.forEach(id => onRemoveSetFromTournament(id));
+                          clearSelection();
+                        }}
+                        className="rounded-lg bg-slate-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-500"
+                      >
+                        Remove from Tournament
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setDeleteModalOpen(true)}
+                      className="rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500"
+                    >
+                      Delete ({selectedKeys.size})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearSelection}
+                      className="rounded-lg px-2 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/10 hover:text-white"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+
+                {selectedKeys.size === 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onNewGame({
+                        gameId: activeFolder?.kind === 'game' ? activeFolder.item.id : null,
+                        tournamentId: activeFolder?.kind === 'game'
+                          ? (activeFolder.item.tournamentId || null)
+                          : activeFolder?.kind === 'tournament'
+                            ? activeFolder.item.id
+                            : null,
+                      })}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-[0.99]"
+                    >
+                      <span className="text-sm leading-none" aria-hidden="true">+</span>
+                      <span>New Set</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreateModal('game')}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-sky-500 active:scale-[0.99]"
+                    >
+                      <span className="text-sm leading-none" aria-hidden="true">+</span>
+                      <span>New Game</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreateModal('tournament')}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-amber-500 active:scale-[0.99]"
+                    >
+                      <span className="text-sm leading-none" aria-hidden="true">+</span>
+                      <span>New Tournament</span>
+                    </button>
+                  </>
+                )}
 
                 <div className="flex items-center gap-2 rounded-full bg-white/10 py-1 pl-1.5 pr-3">
                   {user.picture ? (
@@ -1658,48 +2958,246 @@
           </header>
 
           <main className="mx-auto max-w-6xl px-4 py-6 sm:py-8">
-            <div className="flex flex-wrap items-end justify-between gap-3">
+            {activeFolder ? (
               <div>
-                <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">Your Games</h1>
-                <p className="mt-1 text-sm text-slate-500">
-                  {games.length === 0
-                    ? 'Start a new game to track rallies, player stats, and match film.'
-                    : `${games.length} recorded ${games.length === 1 ? 'game' : 'games'}. Select a card to view or continue tracking.`}
-                </p>
-              </div>
-            </div>
-
-            {games.length === 0 ? (
-              <div className="mt-8 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-white px-6 py-16 text-center">
-                <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-100 text-3xl">
-                  🏐
-                </div>
-                <h2 className="mt-4 text-lg font-bold text-slate-900">No games recorded yet</h2>
-                <p className="mt-1.5 max-w-sm text-sm text-slate-500">
-                  Create your first game to set up your lineup and start tracking live stats.
-                </p>
                 <button
                   type="button"
-                  onClick={onNewGame}
-                  className="mt-6 inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-[0.99]"
+                  onClick={handleBackFromFolder}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold text-slate-600 transition hover:bg-slate-200/70 hover:text-slate-900"
                 >
-                  <span aria-hidden="true">+</span>
-                  <span>New Game</span>
+                  {activeFolder.kind === 'game' && activeFolder.item.tournamentId
+                    ? `← Back to ${tournaments.find(t => t.id === activeFolder.item.tournamentId)?.name || 'Tournament'}`
+                    : '← Back to Dashboard'}
                 </button>
+                <div className="mt-3 flex flex-wrap items-center gap-3">
+                  <span className="text-3xl" aria-hidden="true">
+                    {activeFolder.kind === 'tournament' ? '🏆' : '📁'}
+                  </span>
+                  <div>
+                    <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">
+                      {activeFolder.item.name}
+                    </h1>
+                    <p className="text-xs text-slate-500">
+                      {activeFolder.kind === 'tournament' ? 'Tournament folder' : 'Game folder'}
+                      {activeFolder.item.date ? ` · ${activeFolder.item.date}` : ''}
+                    </p>
+                  </div>
+                </div>
+
+                {activeFolder.kind === 'tournament' && activeFolder.games.length > 0 && (
+                  <div className="mt-6">
+                    <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-500">Games</h2>
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                      {activeFolder.games.map(g => (
+                        <FolderCard
+                          key={`g-${g.id}`}
+                          kind="game"
+                          item={g}
+                          sets={sets.filter(s => s.gameId === g.id)}
+                          selected={selectedKeys.has(`game:${g.id}`)}
+                          onToggleSelect={id => toggleSelect('game', id)}
+                          onOpen={handleOpenFolder}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="mt-6">
+                  {activeFolder.kind === 'tournament' && (
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                        Ungrouped Sets in Tournament
+                      </h2>
+                      {activeFolder.sets.length > 0 && (
+                        <span className="text-xs text-slate-400">
+                          Check sets below to group them into a Game (e.g. Semifinals)
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {activeFolder.sets.length === 0 ? (
+                    <div className="rounded-2xl border-2 border-dashed border-slate-300 bg-white px-6 py-12 text-center text-sm text-slate-500">
+                      {activeFolder.kind === 'tournament' && activeFolder.games.length > 0
+                        ? 'All sets in this tournament are grouped into games above.'
+                        : `No sets inside this ${activeFolder.kind} yet. Select sets on the dashboard to add them here.`}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                      {activeFolder.sets.map(s => (
+                        <GameCard
+                          key={s.id}
+                          game={s}
+                          selected={selectedKeys.has(`set:${s.id}`)}
+                          onToggleSelect={id => toggleSelect('set', id)}
+                          onOpen={onOpenGame}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
-              <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                {games.map(game => (
-                  <GameCard
-                    key={game.id}
-                    game={game}
-                    onOpen={onOpenGame}
-                    onDelete={onDeleteGame}
-                  />
-                ))}
-              </div>
+              <>
+                <div className="flex flex-wrap items-end justify-between gap-4">
+                  <div>
+                    <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">Your Library</h1>
+                    <p className="mt-1 text-sm text-slate-500">
+                      {sets.length === 0 && gameGroups.length === 0 && tournaments.length === 0
+                        ? 'Start a new set to track rallies, player stats, and match film.'
+                        : 'Select checkboxes on sets, games, or tournaments to delete them, or select sets to group them.'}
+                    </p>
+                  </div>
+
+                  <div className="inline-flex rounded-xl bg-white p-1 shadow-sm ring-1 ring-slate-200" role="tablist" aria-label="Filter dashboard">
+                    {filterBtns.map(btn => {
+                      const active = filter === btn.key;
+                      return (
+                        <button
+                          key={btn.key}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setFilter(btn.key)}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                            active
+                              ? 'bg-slate-900 text-white shadow-xs'
+                              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                          }`}
+                        >
+                          <span>{btn.label}</span>
+                          <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                            active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'
+                          }`}>
+                            {btn.count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {counts[filter] === 0 ? (
+                  <div className="mt-8 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-white px-6 py-16 text-center">
+                    <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-100 text-3xl">
+                      {filter === 'tournaments' ? '🏆' : filter === 'games' ? '📁' : '🏐'}
+                    </div>
+                    <h2 className="mt-4 text-lg font-bold text-slate-900">
+                      {filter === 'all' && 'Nothing recorded yet'}
+                      {filter === 'sets' && 'No sets yet'}
+                      {filter === 'games' && 'No games yet'}
+                      {filter === 'tournaments' && 'No tournaments yet'}
+                    </h2>
+                    <p className="mt-1.5 max-w-sm text-sm text-slate-500">
+                      {filter === 'games' || filter === 'tournaments'
+                        ? `Check one or more set cards and click "Add to ${filter === 'games' ? 'Game' : 'Tournament'}" at the top.`
+                        : 'Create a new set to set up your lineup and start tracking live stats.'}
+                    </p>
+                    {(filter === 'all' || filter === 'sets') && (
+                      <button
+                        type="button"
+                        onClick={() => onNewGame()}
+                        className="mt-6 inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-[0.99]"
+                      >
+                        <span aria-hidden="true">+</span>
+                        <span>New Set</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    {(filter === 'all' || filter === 'tournaments') && tournaments.map(t => {
+                      const tGameIds = new Set(gameGroups.filter(g => g.tournamentId === t.id).map(g => g.id));
+                      const tSets = sets.filter(s => s.tournamentId === t.id || (s.gameId && tGameIds.has(s.gameId)));
+                      return (
+                        <FolderCard
+                          key={`t-${t.id}`}
+                          kind="tournament"
+                          item={t}
+                          sets={tSets}
+                          gamesCount={tGameIds.size}
+                          selected={selectedKeys.has(`tournament:${t.id}`)}
+                          onToggleSelect={id => toggleSelect('tournament', id)}
+                          onOpen={handleOpenFolder}
+                        />
+                      );
+                    })}
+
+                    {(filter === 'all' ? topLevelGames : filter === 'games' ? gameGroups : []).map(g => (
+                      <FolderCard
+                        key={`g-${g.id}`}
+                        kind="game"
+                        item={g}
+                        sets={sets.filter(s => s.gameId === g.id)}
+                        selected={selectedKeys.has(`game:${g.id}`)}
+                        onToggleSelect={id => toggleSelect('game', id)}
+                        onOpen={handleOpenFolder}
+                      />
+                    ))}
+
+                    {(filter === 'all' ? ungroupedSets : filter === 'sets' ? sets : []).map(s => (
+                      <GameCard
+                        key={s.id}
+                        game={s}
+                        selected={selectedKeys.has(`set:${s.id}`)}
+                        onToggleSelect={id => toggleSelect('set', id)}
+                        onOpen={onOpenGame}
+                        contextLabel={filter === 'sets' ? getSetContext(s).label : undefined}
+                      />
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </main>
+
+          {groupModal && (
+            <GroupSetsModal
+              mode={groupModal}
+              itemKind={groupModal === 'tournament' && onlyGamesSelected ? 'game' : 'set'}
+              selectedCount={groupModal === 'tournament' && onlyGamesSelected ? selectedGameIds.length : selectedSetIds.length}
+              existingItems={
+                groupModal === 'game'
+                  ? (activeFolder?.kind === 'tournament'
+                      ? gameGroups.filter(g => g.tournamentId === activeFolder.item.id)
+                      : gameGroups)
+                  : tournaments
+              }
+              tournaments={groupModal === 'game' && activeFolder?.kind !== 'tournament' ? tournaments : null}
+              onClose={() => setGroupModal(null)}
+              onConfirmExisting={handleConfirmExisting}
+              onConfirmNew={handleConfirmNew}
+            />
+          )}
+
+          {createModal && (
+            <CreateFolderModal
+              mode={createModal}
+              insideTournamentName={activeFolder?.kind === 'tournament' ? activeFolder.item.name : null}
+              onClose={() => setCreateModal(null)}
+              onConfirm={({ name, date }) => {
+                if (createModal === 'game') {
+                  onCreateGameGroup({
+                    name,
+                    tournamentId: activeFolder?.kind === 'tournament' ? activeFolder.item.id : null,
+                  });
+                } else {
+                  onCreateTournament({ name, date });
+                }
+                setCreateModal(null);
+              }}
+            />
+          )}
+
+          {deleteModalOpen && (
+            <ConfirmDeleteModal
+              setCount={selectedSetIds.length}
+              gameCount={selectedGameIds.length}
+              tournamentCount={selectedTournamentIds.length}
+              onClose={() => setDeleteModalOpen(false)}
+              onConfirm={handleConfirmDelete}
+            />
+          )}
         </div>
       );
     }
@@ -1712,13 +3210,27 @@
       const [games, setGames] = useState(() => (
         auth.mode === 'google' && auth.user ? loadUserGames(auth.user.sub) : []
       ));
+      const [gameGroups, setGameGroups] = useState(() => (
+        auth.mode === 'google' && auth.user ? loadJsonList(userGameGroupsKey(auth.user.sub)) : []
+      ));
+      const [tournaments, setTournaments] = useState(() => (
+        auth.mode === 'google' && auth.user ? loadJsonList(userTournamentsKey(auth.user.sub)) : []
+      ));
       const [route, setRoute] = useState(parseHashRoute);
+      const [openFolder, setOpenFolder] = useState(() => {
+        if (auth.mode === 'google' && auth.user) {
+          const r = parseHashRoute();
+          if (r.page === 'tournament' && r.id) return { kind: 'tournament', id: r.id };
+          if (r.page === 'game' && r.id) return { kind: 'game', id: r.id };
+        }
+        return null;
+      });
       const [activeGameId, setActiveGameId] = useState(() => {
         if (auth.mode === 'google' && auth.user) {
           const initialRoute = parseHashRoute();
-          if (initialRoute.page === 'game' && initialRoute.gameId) {
+          if (initialRoute.page === 'set' && initialRoute.id) {
             const initialGames = loadUserGames(auth.user.sub);
-            if (initialGames.some(g => g.id === initialRoute.gameId)) return initialRoute.gameId;
+            if (initialGames.some(g => g.id === initialRoute.id)) return initialRoute.id;
           }
         }
         return null;
@@ -1726,57 +3238,135 @@
       const [state, dispatch] = useReducer(reducer, undefined, () => {
         if (auth.mode === 'google' && auth.user) {
           const initialRoute = parseHashRoute();
-          if (initialRoute.page === 'game' && initialRoute.gameId) {
-            const found = loadUserGames(auth.user.sub).find(g => g.id === initialRoute.gameId);
+          if (initialRoute.page === 'set' && initialRoute.id) {
+            const found = loadUserGames(auth.user.sub).find(g => g.id === initialRoute.id);
             if (found) return found.state;
           }
           return defaultState();
         }
         return loadState();
       });
+      const [setupConfirmed, setSetupConfirmed] = useState(() => lineupStatus(state.players).valid);
       const [rosterOpen, setRosterOpen] = useState(false);
+      const [statsOpen, setStatsOpen] = useState(false);
       const [resetOpen, setResetOpen] = useState(false);
+      const [filmMode, setFilmMode] = useState(false);
       const [toast, showToast] = useToast();
-      const headerRef = useRef(null);
       const loadedGameIdRef = useRef(activeGameId);
+      const cloudSaveTimerRef = useRef(null);
+      const authExpiredNotifiedRef = useRef(false);
       const isDashboard = auth.mode === 'google' && !activeGameId;
-      const headerH = useElementHeight(headerRef, `${auth.mode}:${activeGameId || 'dashboard'}`);
+
+      const handleCloudError = useCallback((err, label = 'sync') => {
+        console.warn(`Cloud ${label} failed:`, err);
+        if (err?.status === 401 && !authExpiredNotifiedRef.current) {
+          authExpiredNotifiedRef.current = true;
+          showToast('Cloud session expired — sign in again to sync', 'error');
+        }
+      }, [showToast]);
+
+      const syncGamesFromCloud = useCallback(async (user, idToken) => {
+        if (!user || !idToken) return;
+        try {
+          const [setsRes, gamesRes, tournsRes] = await Promise.all([
+            apiRequest('/sets', { idToken }),
+            apiRequest('/games', { idToken }).catch(() => ({ games: [] })),
+            apiRequest('/tournaments', { idToken }).catch(() => ({ tournaments: [] })),
+          ]);
+          const localById = new Map(loadUserGames(user.sub).map(g => [g.id, g]));
+          const hydratedSets = (setsRes.sets || [])
+            .filter(s => s && s.id)
+            .map(s => {
+              const local = localById.get(String(s.id));
+              return {
+                id: String(s.id),
+                gameId: s.gameId || null,
+                tournamentId: s.tournamentId || null,
+                createdAt: Number(s.createdAt) || Date.now(),
+                updatedAt: Number(s.updatedAt) || Number(s.createdAt) || Date.now(),
+                state: sanitizeMatchState({
+                  teamNames: s.teamNames,
+                  players: s.players,
+                  video: s.video,
+                  rallies: s.rallies,
+                  currentRally: s.currentRally,
+                  completed: s.completed !== undefined ? s.completed : local?.state?.completed,
+                }),
+              };
+            })
+            .sort((a, b) => b.updatedAt - a.updatedAt);
+          const hydratedGroups = (gamesRes.games || []).filter(g => g && g.id);
+          const hydratedTourns = (tournsRes.tournaments || []).filter(t => t && t.id);
+
+          setGames(hydratedSets);
+          setGameGroups(hydratedGroups);
+          setTournaments(hydratedTourns);
+          saveUserGames(user.sub, hydratedSets);
+          saveJsonList(userGameGroupsKey(user.sub), hydratedGroups);
+          saveJsonList(userTournamentsKey(user.sub), hydratedTourns);
+        } catch (err) {
+          handleCloudError(err, 'load');
+        }
+      }, [handleCloudError]);
+
+      // Fetch cloud games on initial load when we have a valid JWT.
+      useEffect(() => {
+        if (auth.mode === 'google' && auth.user && auth.idToken) {
+          syncGamesFromCloud(auth.user, auth.idToken);
+        }
+      }, [auth.mode, auth.user, auth.idToken, syncGamesFromCloud]);
 
       // Keep URL hash aligned with current view on initial load / auth transitions.
       useEffect(() => {
         if (auth.mode === 'landing') {
           setHashRoute('/');
         } else if (auth.mode === 'guest') {
-          setHashRoute('/game');
+          setHashRoute('/set');
         } else if (auth.mode === 'google') {
-          if (activeGameId) setHashRoute(`/game/${encodeURIComponent(activeGameId)}`);
+          if (activeGameId) setHashRoute(`/set/${encodeURIComponent(activeGameId)}`);
+          else if (openFolder?.kind === 'tournament' && openFolder.id) setHashRoute(`/tournament/${encodeURIComponent(openFolder.id)}`);
+          else if (openFolder?.kind === 'game' && openFolder.id) setHashRoute(`/game/${encodeURIComponent(openFolder.id)}`);
           else setHashRoute('/dashboard');
         }
-      }, [auth.mode, activeGameId]);
+      }, [auth.mode, activeGameId, openFolder]);
 
-      // Support browser Back/Forward navigation between #/dashboard and #/game/<id>.
+      // Support browser Back/Forward navigation between #/dashboard, #/set/<id>, #/game/<id>, #/tournament/<id>.
       useEffect(() => {
         const onHashChange = () => {
           const next = parseHashRoute();
           setRoute(next);
           if (auth.mode !== 'google') return;
-          if (next.page === 'game' && next.gameId) {
-            const found = games.find(g => g.id === next.gameId);
+          if (next.page === 'set' && next.id) {
+            const found = games.find(g => g.id === next.id);
             if (found) {
               loadedGameIdRef.current = found.id;
               setActiveGameId(found.id);
               dispatch({ type: 'LOAD_STATE', state: found.state });
+              setSetupConfirmed(lineupStatus(found.state.players).valid);
               return;
             }
           }
+          if (next.page === 'tournament' && next.id) {
+            loadedGameIdRef.current = null;
+            setActiveGameId(null);
+            setOpenFolder({ kind: 'tournament', id: next.id });
+            return;
+          }
+          if (next.page === 'game' && next.id) {
+            loadedGameIdRef.current = null;
+            setActiveGameId(null);
+            setOpenFolder({ kind: 'game', id: next.id });
+            return;
+          }
           loadedGameIdRef.current = null;
           setActiveGameId(null);
+          setOpenFolder(null);
         };
         window.addEventListener('hashchange', onHashChange);
         return () => window.removeEventListener('hashchange', onHashChange);
       }, [auth.mode, games]);
 
-      // Auto-save match state: guest -> localStorage STORAGE_KEY; google -> active game record.
+      // Auto-save match state: guest -> localStorage; google -> local cache + debounced DynamoDB sync.
       useEffect(() => {
         if (auth.mode === 'guest') {
           try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
@@ -1795,12 +3385,33 @@
             saveUserGames(auth.user.sub, sorted);
             return sorted;
           });
-        }
-      }, [state, auth.mode, auth.user, activeGameId]);
 
-      const handleGoogleLogin = useCallback(({ user, accessToken }) => {
+          if (auth.idToken) {
+            if (cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
+            const targetSetId = activeGameId;
+            const token = auth.idToken;
+            cloudSaveTimerRef.current = setTimeout(() => {
+              apiRequest(`/sets/${encodeURIComponent(targetSetId)}`, {
+                method: 'PUT',
+                idToken: token,
+                body: {
+                  ...gameMetadataPayload(state),
+                  rallies: state.rallies,
+                  currentRally: state.currentRally,
+                },
+              }).catch(err => handleCloudError(err, 'save'));
+            }, 700);
+          }
+        }
+        return () => {
+          if (cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
+        };
+      }, [state, auth.mode, auth.user, auth.idToken, activeGameId, handleCloudError]);
+
+      const handleGoogleLogin = useCallback(({ user, idToken }) => {
+        authExpiredNotifiedRef.current = false;
         try {
-          localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ mode: 'google', user }));
+          localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ mode: 'google', user, idToken }));
           sessionStorage.removeItem(GUEST_SESSION_KEY);
         } catch (e) {
           console.warn('Could not persist auth session.', e);
@@ -1808,8 +3419,10 @@
         const userGames = loadUserGames(user.sub);
         loadedGameIdRef.current = null;
         setGames(userGames);
+        setGameGroups(loadJsonList(userGameGroupsKey(user.sub)));
+        setTournaments(loadJsonList(userTournamentsKey(user.sub)));
         setActiveGameId(null);
-        setAuth({ mode: 'google', user, accessToken });
+        setAuth({ mode: 'google', user, idToken });
         setHashRoute('/dashboard');
         showToast(`Signed in as ${user.name || user.email}`);
       }, [showToast]);
@@ -1819,15 +3432,17 @@
         catch (e) { console.warn('Could not persist guest session.', e); }
         loadedGameIdRef.current = null;
         setActiveGameId(null);
-        dispatch({ type: 'LOAD_STATE', state: loadState() });
-        setAuth({ mode: 'guest', user: null, accessToken: null });
+        const guestState = loadState();
+        dispatch({ type: 'LOAD_STATE', state: guestState });
+        setSetupConfirmed(lineupStatus(guestState.players).valid);
+        setAuth({ mode: 'guest', user: null, idToken: null });
         setHashRoute('/game');
       }, []);
 
       const handleSignOut = useCallback(() => {
-        if (auth.accessToken && window.google?.accounts?.oauth2?.revoke) {
-          try { window.google.accounts.oauth2.revoke(auth.accessToken, () => { }); }
-          catch (e) { console.warn('Token revoke failed', e); }
+        if (window.google?.accounts?.id?.disableAutoSelect) {
+          try { window.google.accounts.id.disableAutoSelect(); }
+          catch (e) { console.warn('Disable auto-select failed', e); }
         }
         try {
           localStorage.removeItem(AUTH_STORAGE_KEY);
@@ -1838,24 +3453,33 @@
         loadedGameIdRef.current = null;
         setActiveGameId(null);
         setGames([]);
-        setAuth({ mode: 'landing', user: null, accessToken: null });
+        setGameGroups([]);
+        setTournaments([]);
+        setAuth({ mode: 'landing', user: null, idToken: null });
         setHashRoute('/');
-      }, [auth.accessToken]);
+      }, []);
 
       const handleGoToLogin = useCallback(() => {
         try { sessionStorage.removeItem(GUEST_SESSION_KEY); }
         catch (e) { console.warn('Could not clear guest session.', e); }
         loadedGameIdRef.current = null;
         setActiveGameId(null);
-        setAuth({ mode: 'landing', user: null, accessToken: null });
+        setAuth({ mode: 'landing', user: null, idToken: null });
         setHashRoute('/');
       }, []);
 
-      const handleNewGame = useCallback(() => {
+      const handleNewGame = useCallback(({ gameId = null, tournamentId = null } = {}) => {
         if (!auth.user) return;
         const now = Date.now();
         const freshState = defaultState();
-        const newGame = { id: uid(), createdAt: now, updatedAt: now, state: freshState };
+        const newGame = {
+          id: uid(),
+          gameId: gameId || null,
+          tournamentId: tournamentId || null,
+          createdAt: now,
+          updatedAt: now,
+          state: freshState,
+        };
         setGames(prev => {
           const next = [newGame, ...prev];
           saveUserGames(auth.user.sub, next);
@@ -1863,40 +3487,478 @@
         });
         loadedGameIdRef.current = newGame.id;
         dispatch({ type: 'LOAD_STATE', state: freshState });
+        setSetupConfirmed(false);
         setActiveGameId(newGame.id);
-        setHashRoute(`/game/${encodeURIComponent(newGame.id)}`);
-      }, [auth.user]);
+        setHashRoute(`/set/${encodeURIComponent(newGame.id)}`);
+
+        if (auth.idToken) {
+          apiRequest('/sets', {
+            method: 'POST',
+            idToken: auth.idToken,
+            body: {
+              id: newGame.id,
+              ...(newGame.gameId ? { gameId: newGame.gameId } : {}),
+              ...(newGame.tournamentId ? { tournamentId: newGame.tournamentId } : {}),
+              ...gameMetadataPayload(freshState),
+              rallies: [],
+              currentRally: [],
+              createdAt: now,
+            },
+          }).catch(err => handleCloudError(err, 'create set'));
+        }
+      }, [auth.user, auth.idToken, handleCloudError]);
 
       const handleOpenGame = useCallback((gameId) => {
         const found = games.find(g => g.id === gameId);
         if (!found) return;
         loadedGameIdRef.current = found.id;
         dispatch({ type: 'LOAD_STATE', state: found.state });
+        setSetupConfirmed(lineupStatus(found.state.players).valid);
         setActiveGameId(found.id);
-        setHashRoute(`/game/${encodeURIComponent(found.id)}`);
-      }, [games]);
+        setHashRoute(`/set/${encodeURIComponent(found.id)}`);
 
-      const handleDeleteGame = useCallback((gameId) => {
-        if (!auth.user) return;
-        setGames(prev => {
-          const next = prev.filter(g => g.id !== gameId);
-          saveUserGames(auth.user.sub, next);
-          return next;
-        });
-        if (activeGameId === gameId) {
-          loadedGameIdRef.current = null;
-          setActiveGameId(null);
+        if (auth.idToken) {
+          apiRequest(`/sets/${encodeURIComponent(gameId)}`, { idToken: auth.idToken })
+            .then(data => {
+              if (loadedGameIdRef.current !== gameId) return;
+              const hydratedState = sanitizeMatchState({
+                teamNames: data.teamNames,
+                players: data.players,
+                video: data.video,
+                rallies: data.rallies,
+                currentRally: data.currentRally,
+                completed: data.completed !== undefined ? data.completed : found.state.completed,
+              });
+              dispatch({ type: 'LOAD_STATE', state: hydratedState });
+              setSetupConfirmed(lineupStatus(hydratedState.players).valid);
+            })
+            .catch(err => handleCloudError(err, 'open set'));
         }
-        showToast('Game deleted');
-      }, [auth.user, activeGameId, showToast]);
+      }, [games, auth.idToken, handleCloudError]);
 
       const handleGoToDashboard = useCallback(() => {
         loadedGameIdRef.current = null;
         setActiveGameId(null);
+        setOpenFolder(null);
         setHashRoute('/dashboard');
       }, []);
 
+      const handleCreateGameGroup = useCallback(({ name, tournamentId = null }) => {
+        if (!auth.user || !name) return;
+        const now = Date.now();
+        const newGroup = {
+          id: uid(),
+          name,
+          tournamentId: tournamentId || null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        setGameGroups(prev => {
+          const next = [newGroup, ...prev];
+          saveJsonList(userGameGroupsKey(auth.user.sub), next);
+          return next;
+        });
+        if (auth.idToken) {
+          apiRequest('/games', {
+            method: 'POST',
+            idToken: auth.idToken,
+            body: {
+              id: newGroup.id,
+              name: newGroup.name,
+              tournamentId: newGroup.tournamentId,
+              createdAt: now,
+            },
+          }).catch(err => handleCloudError(err, 'create game'));
+        }
+        showToast('Game created');
+      }, [auth.user, auth.idToken, handleCloudError, showToast]);
+
+      const handleCreateTournament = useCallback(({ name, date = '' }) => {
+        if (!auth.user || !name) return;
+        const now = Date.now();
+        const newTourn = {
+          id: uid(),
+          name,
+          date: date || '',
+          location: '',
+          createdAt: now,
+          updatedAt: now,
+        };
+        setTournaments(prev => {
+          const next = [newTourn, ...prev];
+          saveJsonList(userTournamentsKey(auth.user.sub), next);
+          return next;
+        });
+        if (auth.idToken) {
+          apiRequest('/tournaments', {
+            method: 'POST',
+            idToken: auth.idToken,
+            body: { id: newTourn.id, name: newTourn.name, date: newTourn.date },
+          }).catch(err => handleCloudError(err, 'create tournament'));
+        }
+        showToast('Tournament created');
+      }, [auth.user, auth.idToken, handleCloudError, showToast]);
+
+      const handleAssignSetsToGame = useCallback(async (setIds, { gameId, name, tournamentId = null }) => {
+        if (!auth.user || !setIds.length) return;
+        const eligibleIds = setIds.filter(id => {
+          const s = games.find(x => x.id === id);
+          return s && !s.gameId;
+        });
+        if (!eligibleIds.length) return;
+        let targetId = gameId;
+        let resolvedTournamentId = tournamentId || null;
+        const now = Date.now();
+        if (!targetId) {
+          targetId = uid();
+          const newGroup = {
+            id: targetId,
+            name: name || 'Untitled Game',
+            tournamentId: resolvedTournamentId,
+            createdAt: now,
+            updatedAt: now,
+          };
+          setGameGroups(prev => {
+            const next = [newGroup, ...prev];
+            saveJsonList(userGameGroupsKey(auth.user.sub), next);
+            return next;
+          });
+          if (auth.idToken) {
+            apiRequest('/games', {
+              method: 'POST',
+              idToken: auth.idToken,
+              body: {
+                id: targetId,
+                name: newGroup.name,
+                tournamentId: newGroup.tournamentId,
+                createdAt: now,
+              },
+            }).catch(err => handleCloudError(err, 'create game'));
+          }
+        } else {
+          const existingGroup = gameGroups.find(g => g.id === targetId);
+          if (existingGroup?.tournamentId) resolvedTournamentId = existingGroup.tournamentId;
+        }
+        const idSet = new Set(eligibleIds);
+        setGames(prev => {
+          const next = prev.map(s => idSet.has(s.id)
+            ? { ...s, gameId: targetId, tournamentId: resolvedTournamentId || s.tournamentId || null, updatedAt: now }
+            : s
+          );
+          saveUserGames(auth.user.sub, next);
+          return next;
+        });
+        if (auth.idToken) {
+          Promise.all(eligibleIds.map(id =>
+            apiRequest(`/sets/${encodeURIComponent(id)}`, {
+              method: 'PUT',
+              idToken: auth.idToken,
+              body: resolvedTournamentId
+                ? { gameId: targetId, tournamentId: resolvedTournamentId }
+                : { gameId: targetId },
+            })
+          )).catch(err => handleCloudError(err, 'assign sets to game'));
+        }
+        showToast(`Added ${eligibleIds.length} ${eligibleIds.length === 1 ? 'set' : 'sets'} to game`);
+      }, [auth.user, auth.idToken, games, gameGroups, handleCloudError, showToast]);
+
+      const handleAssignSetsToTournament = useCallback(async (setIds, { tournamentId, name, date }) => {
+        if (!auth.user || !setIds.length) return;
+        const gameTournById = new Map(gameGroups.map(g => [g.id, g.tournamentId || null]));
+        const eligibleIds = setIds.filter(id => {
+          const s = games.find(x => x.id === id);
+          if (!s) return false;
+          return !s.tournamentId && !(s.gameId && gameTournById.get(s.gameId));
+        });
+        if (!eligibleIds.length) return;
+        let targetId = tournamentId;
+        const now = Date.now();
+        if (!targetId) {
+          targetId = uid();
+          const newTourn = { id: targetId, name: name || 'Untitled Tournament', date: date || '', location: '', createdAt: now, updatedAt: now };
+          setTournaments(prev => {
+            const next = [newTourn, ...prev];
+            saveJsonList(userTournamentsKey(auth.user.sub), next);
+            return next;
+          });
+          if (auth.idToken) {
+            apiRequest('/tournaments', {
+              method: 'POST',
+              idToken: auth.idToken,
+              body: { id: targetId, name: newTourn.name, date: newTourn.date },
+            }).catch(err => handleCloudError(err, 'create tournament'));
+          }
+        }
+        const idSet = new Set(eligibleIds);
+        setGames(prev => {
+          const next = prev.map(s => idSet.has(s.id) ? { ...s, tournamentId: targetId, updatedAt: now } : s);
+          saveUserGames(auth.user.sub, next);
+          return next;
+        });
+        if (auth.idToken) {
+          Promise.all(eligibleIds.map(id =>
+            apiRequest(`/sets/${encodeURIComponent(id)}`, {
+              method: 'PUT',
+              idToken: auth.idToken,
+              body: { tournamentId: targetId },
+            })
+          )).catch(err => handleCloudError(err, 'assign sets to tournament'));
+        }
+        showToast(`Added ${eligibleIds.length} ${eligibleIds.length === 1 ? 'set' : 'sets'} to tournament`);
+      }, [auth.user, auth.idToken, games, gameGroups, handleCloudError, showToast]);
+
+      const handleAssignGamesToTournament = useCallback(async (gameIds, { tournamentId, name, date }) => {
+        if (!auth.user || !gameIds.length) return;
+        const eligibleIds = gameIds.filter(id => {
+          const g = gameGroups.find(x => x.id === id);
+          return g && !g.tournamentId;
+        });
+        if (!eligibleIds.length) return;
+        let targetId = tournamentId;
+        const now = Date.now();
+        if (!targetId) {
+          targetId = uid();
+          const newTourn = { id: targetId, name: name || 'Untitled Tournament', date: date || '', location: '', createdAt: now, updatedAt: now };
+          setTournaments(prev => {
+            const next = [newTourn, ...prev];
+            saveJsonList(userTournamentsKey(auth.user.sub), next);
+            return next;
+          });
+          if (auth.idToken) {
+            apiRequest('/tournaments', {
+              method: 'POST',
+              idToken: auth.idToken,
+              body: { id: targetId, name: newTourn.name, date: newTourn.date },
+            }).catch(err => handleCloudError(err, 'create tournament'));
+          }
+        }
+        const gameIdSet = new Set(eligibleIds);
+        setGameGroups(prev => {
+          const next = prev.map(g => gameIdSet.has(g.id) ? { ...g, tournamentId: targetId, updatedAt: now } : g);
+          saveJsonList(userGameGroupsKey(auth.user.sub), next);
+          return next;
+        });
+        const memberSetIds = games.filter(s => s.gameId && gameIdSet.has(s.gameId)).map(s => s.id);
+        if (memberSetIds.length) {
+          const memberSetIdSet = new Set(memberSetIds);
+          setGames(prev => {
+            const next = prev.map(s => memberSetIdSet.has(s.id) ? { ...s, tournamentId: targetId, updatedAt: now } : s);
+            saveUserGames(auth.user.sub, next);
+            return next;
+          });
+        }
+        if (auth.idToken) {
+          Promise.all([
+            ...eligibleIds.map(id =>
+              apiRequest(`/games/${encodeURIComponent(id)}`, {
+                method: 'PUT',
+                idToken: auth.idToken,
+                body: { tournamentId: targetId },
+              })
+            ),
+            ...memberSetIds.map(id =>
+              apiRequest(`/sets/${encodeURIComponent(id)}`, {
+                method: 'PUT',
+                idToken: auth.idToken,
+                body: { tournamentId: targetId },
+              })
+            ),
+          ]).catch(err => handleCloudError(err, 'assign games to tournament'));
+        }
+        showToast(`Added ${eligibleIds.length} ${eligibleIds.length === 1 ? 'game' : 'games'} to tournament`);
+      }, [auth.user, auth.idToken, games, gameGroups, handleCloudError, showToast]);
+
+      const handleRemoveSetFromGame = useCallback((setId) => {
+        if (!auth.user) return;
+        setGames(prev => {
+          const next = prev.map(s => s.id === setId ? { ...s, gameId: null, updatedAt: Date.now() } : s);
+          saveUserGames(auth.user.sub, next);
+          return next;
+        });
+        if (auth.idToken) {
+          apiRequest(`/sets/${encodeURIComponent(setId)}`, {
+            method: 'PUT',
+            idToken: auth.idToken,
+            body: { gameId: null },
+          }).catch(err => handleCloudError(err, 'remove set from game'));
+        }
+        showToast('Set removed from game');
+      }, [auth.user, auth.idToken, handleCloudError, showToast]);
+
+      const handleRemoveSetFromTournament = useCallback((setId) => {
+        if (!auth.user) return;
+        const target = games.find(s => s.id === setId);
+        if (!target || target.gameId) return;
+        setGames(prev => {
+          const next = prev.map(s => s.id === setId ? { ...s, tournamentId: null, updatedAt: Date.now() } : s);
+          saveUserGames(auth.user.sub, next);
+          return next;
+        });
+        if (auth.idToken) {
+          apiRequest(`/sets/${encodeURIComponent(setId)}`, {
+            method: 'PUT',
+            idToken: auth.idToken,
+            body: { tournamentId: null },
+          }).catch(err => handleCloudError(err, 'remove set from tournament'));
+        }
+        showToast('Set removed from tournament');
+      }, [auth.user, auth.idToken, games, handleCloudError, showToast]);
+
+      const handleRemoveGameFromTournament = useCallback((gameId) => {
+        if (!auth.user) return;
+        const now = Date.now();
+        setGameGroups(prev => {
+          const next = prev.map(g => g.id === gameId ? { ...g, tournamentId: null, updatedAt: now } : g);
+          saveJsonList(userGameGroupsKey(auth.user.sub), next);
+          return next;
+        });
+        const memberSetIds = games.filter(s => s.gameId === gameId).map(s => s.id);
+        if (memberSetIds.length) {
+          const idSet = new Set(memberSetIds);
+          setGames(prev => {
+            const next = prev.map(s => idSet.has(s.id) ? { ...s, tournamentId: null, updatedAt: now } : s);
+            saveUserGames(auth.user.sub, next);
+            return next;
+          });
+        }
+        if (auth.idToken) {
+          Promise.all([
+            apiRequest(`/games/${encodeURIComponent(gameId)}`, {
+              method: 'PUT',
+              idToken: auth.idToken,
+              body: { tournamentId: null },
+            }),
+            ...memberSetIds.map(id =>
+              apiRequest(`/sets/${encodeURIComponent(id)}`, {
+                method: 'PUT',
+                idToken: auth.idToken,
+                body: { tournamentId: null },
+              })
+            ),
+          ]).catch(err => handleCloudError(err, 'remove game from tournament'));
+        }
+        showToast('Game removed from tournament');
+      }, [auth.user, auth.idToken, games, handleCloudError, showToast]);
+
+      const handleBulkDelete = useCallback(({ setIds = [], gameIds = [], tournamentIds = [] }) => {
+        if (!auth.user) return;
+        const setIdSet = new Set(setIds);
+        const gameIdSet = new Set(gameIds);
+        const tournIdSet = new Set(tournamentIds);
+
+        const setsToUnlinkGame = gameIds.length
+          ? games.filter(s => !setIdSet.has(s.id) && gameIdSet.has(s.gameId)).map(s => s.id)
+          : [];
+        const setsToUnlinkTourn = tournamentIds.length
+          ? games.filter(s => !setIdSet.has(s.id) && tournIdSet.has(s.tournamentId)).map(s => s.id)
+          : [];
+
+        if (gameIds.length) {
+          setGameGroups(prev => {
+            const next = prev.filter(g => !gameIdSet.has(g.id));
+            saveJsonList(userGameGroupsKey(auth.user.sub), next);
+            return next;
+          });
+        }
+
+        if (tournamentIds.length) {
+          setTournaments(prev => {
+            const next = prev.filter(t => !tournIdSet.has(t.id));
+            saveJsonList(userTournamentsKey(auth.user.sub), next);
+            return next;
+          });
+        }
+
+        if (setIds.length || setsToUnlinkGame.length || setsToUnlinkTourn.length) {
+          const now = Date.now();
+          const unlinkGameSet = new Set(setsToUnlinkGame);
+          const unlinkTournSet = new Set(setsToUnlinkTourn);
+          setGames(prev => {
+            const next = prev
+              .filter(s => !setIdSet.has(s.id))
+              .map(s => {
+                const clearGame = unlinkGameSet.has(s.id);
+                const clearTourn = unlinkTournSet.has(s.id);
+                if (!clearGame && !clearTourn) return s;
+                return {
+                  ...s,
+                  gameId: clearGame ? null : s.gameId,
+                  tournamentId: clearTourn ? null : s.tournamentId,
+                  updatedAt: now,
+                };
+              });
+            saveUserGames(auth.user.sub, next);
+            return next;
+          });
+        }
+
+        if (activeGameId && setIdSet.has(activeGameId)) {
+          loadedGameIdRef.current = null;
+          setActiveGameId(null);
+        }
+
+        if (auth.idToken) {
+          const requests = [];
+          const unlinkUpdates = new Map();
+          setsToUnlinkGame.forEach(id => {
+            unlinkUpdates.set(id, { ...(unlinkUpdates.get(id) || {}), gameId: null });
+          });
+          setsToUnlinkTourn.forEach(id => {
+            unlinkUpdates.set(id, { ...(unlinkUpdates.get(id) || {}), tournamentId: null });
+          });
+          unlinkUpdates.forEach((body, id) => {
+            requests.push(
+              apiRequest(`/sets/${encodeURIComponent(id)}`, {
+                method: 'PUT',
+                idToken: auth.idToken,
+                body,
+              })
+            );
+          });
+          setIds.forEach(id => {
+            requests.push(
+              apiRequest(`/sets/${encodeURIComponent(id)}`, {
+                method: 'DELETE',
+                idToken: auth.idToken,
+              })
+            );
+          });
+          gameIds.forEach(id => {
+            requests.push(
+              apiRequest(`/games/${encodeURIComponent(id)}`, {
+                method: 'DELETE',
+                idToken: auth.idToken,
+              })
+            );
+          });
+          tournamentIds.forEach(id => {
+            requests.push(
+              apiRequest(`/tournaments/${encodeURIComponent(id)}`, {
+                method: 'DELETE',
+                idToken: auth.idToken,
+              })
+            );
+          });
+          if (requests.length) {
+            Promise.all(requests).catch(err => handleCloudError(err, 'delete selected items'));
+          }
+        }
+
+        const parts = [];
+        if (setIds.length) parts.push(`${setIds.length} ${setIds.length === 1 ? 'set' : 'sets'}`);
+        if (gameIds.length) parts.push(`${gameIds.length} ${gameIds.length === 1 ? 'game' : 'games'}`);
+        if (tournamentIds.length) parts.push(`${tournamentIds.length} ${tournamentIds.length === 1 ? 'tournament' : 'tournaments'}`);
+        if (parts.length) showToast(`Deleted ${parts.join(', ')}`);
+      }, [auth.user, auth.idToken, games, activeGameId, handleCloudError, showToast]);
+
       const status = useMemo(() => lineupStatus(state.players), [state.players]);
+      useEffect(() => {
+        if (!rosterOpen && !status.valid) setSetupConfirmed(false);
+      }, [rosterOpen, status.valid]);
+      const matchReady = status.valid && setupConfirmed;
+      const isFilmActive = !state.completed && matchReady && filmMode;
+      const isOverlay = isFilmActive && state.video.layout === 'overlay';
+
       const playersById = useMemo(() => Object.fromEntries(state.players.map(p => [p.id, p])), [state.players]);
       const score = useMemo(() => ({
         us: state.rallies.filter(r => r.winner === 'us').length,
@@ -1908,7 +3970,20 @@
 
       const openRoster = useCallback(() => setRosterOpen(true), []);
       const closeRoster = useCallback(() => setRosterOpen(false), []);
+      const openStats = useCallback(() => setStatsOpen(true), []);
+      const closeStats = useCallback(() => setStatsOpen(false), []);
       const cancelReset = useCallback(() => setResetOpen(false), []);
+      const enterFilm = useCallback(() => {
+        setFilmMode(true);
+        dispatch({ type: 'SET_VIDEO', patch: { open: true } });
+      }, []);
+      const exitFilm = useCallback(() => {
+        setFilmMode(false);
+        setStatsOpen(false);
+      }, []);
+      const setVideoLayout = useCallback(layout => {
+        dispatch({ type: 'SET_VIDEO', patch: { layout } });
+      }, []);
 
       const undoRally = () => {
         const last = state.rallies[state.rallies.length - 1];
@@ -1931,10 +4006,22 @@
           <>
             <DashboardPage
               user={auth.user}
-              games={games}
+              sets={games}
+              gameGroups={gameGroups}
+              tournaments={tournaments}
+              openFolder={openFolder}
+              onSetOpenFolder={setOpenFolder}
               onNewGame={handleNewGame}
+              onCreateGameGroup={handleCreateGameGroup}
+              onCreateTournament={handleCreateTournament}
               onOpenGame={handleOpenGame}
-              onDeleteGame={handleDeleteGame}
+              onBulkDelete={handleBulkDelete}
+              onAssignSetsToGame={handleAssignSetsToGame}
+              onAssignSetsToTournament={handleAssignSetsToTournament}
+              onAssignGamesToTournament={handleAssignGamesToTournament}
+              onRemoveSetFromGame={handleRemoveSetFromGame}
+              onRemoveSetFromTournament={handleRemoveSetFromTournament}
+              onRemoveGameFromTournament={handleRemoveGameFromTournament}
               onSignOut={handleSignOut}
             />
             <Toast toast={toast} />
@@ -1943,54 +4030,197 @@
       }
 
       return (
-        <div className="min-h-screen">
-          <header ref={headerRef} className="sticky top-0 z-30 shadow-lg">
-            <VideoPanel video={state.video} onChange={patch => dispatch({ type: 'SET_VIDEO', patch })} />
-            <Scoreboard
-              teamNames={state.teamNames}
-              score={score}
-              status={status}
-              rallyNumber={state.rallies.length + 1}
-              auth={auth}
-              onOpenRoster={openRoster}
-              onReset={() => setResetOpen(true)}
-              onSignOut={handleSignOut}
-              onGoToLogin={handleGoToLogin}
-              onGoToDashboard={handleGoToDashboard}
-            />
-            <StagingBar
-              currentRally={state.currentRally}
-              playersById={playersById}
-              rallyNumber={state.rallies.length + 1}
-              hasRallies={state.rallies.length > 0}
-              dispatch={dispatch}
-              onUndoRally={undoRally}
-            />
-          </header>
+        <div className={isFilmActive ? 'flex h-screen flex-col overflow-hidden bg-slate-100' : 'min-h-screen'}>
+          <TopNavBar
+            auth={auth}
+            onSignOut={handleSignOut}
+            onGoToLogin={handleGoToLogin}
+            onGoToDashboard={handleGoToDashboard}
+          />
 
-          <main className="mx-auto max-w-[1600px] space-y-4 p-3 sm:p-4">
-            <ActionGrid
-              status={status}
-              currentRally={state.currentRally}
-              maxHeight={`max(260px, calc(100vh - ${Math.round(headerH)}px - 2rem))`}
-              teamNames={state.teamNames}
-              dispatch={dispatch}
-              onOpenRoster={openRoster}
-              showToast={showToast}
-            />
-            <StatsSection table={table} teamNames={state.teamNames} score={score} rallyCount={state.rallies.length} showToast={showToast} />
-            <RallyHistory rallies={state.rallies} playersById={playersById} teamNames={state.teamNames} />
-            <footer className="pb-6 pt-2 text-center text-xs text-slate-400">
-              All data is stored only in this browser (localStorage). Nothing is sent to any server.
-            </footer>
+          <main
+            className={
+              isFilmActive
+                ? 'mx-auto flex min-h-0 w-full max-w-[1920px] flex-1 flex-col gap-2 overflow-hidden p-2'
+                : 'mx-auto max-w-[1600px] space-y-4 p-3 sm:p-4'
+            }
+          >
+            {state.completed ? (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-white shadow-sm ring-1 ring-slate-800">
+                  <span className="rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-500/40">
+                    Complete
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      dispatch({ type: 'SET_COMPLETED', completed: false });
+                      setSetupConfirmed(lineupStatus(state.players).valid);
+                      if (auth.mode === 'google' && auth.idToken && activeGameId) {
+                        apiRequest(`/sets/${encodeURIComponent(activeGameId)}`, {
+                          method: 'PUT',
+                          idToken: auth.idToken,
+                          body: { completed: false },
+                        }).catch(err => handleCloudError(err, 'save completed'));
+                      }
+                    }}
+                    className="rounded-md bg-white/10 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-white/20"
+                  >
+                    Edit
+                  </button>
+                </div>
+                <StatsSection
+                  table={table}
+                  teamNames={state.teamNames}
+                  score={score}
+                  rallyCount={state.rallies.length}
+                  showToast={showToast}
+                />
+              </div>
+            ) : !matchReady ? (
+              <RosterSetupView
+                state={state}
+                status={status}
+                dispatch={dispatch}
+                onStartMatch={() => setSetupConfirmed(true)}
+              />
+            ) : (
+              <>
+                <Scoreboard
+                  teamNames={state.teamNames}
+                  score={score}
+                  status={status}
+                  onOpenRoster={openRoster}
+                  onReset={() => setResetOpen(true)}
+                  filmMode={isFilmActive}
+                  onToggleFilm={isFilmActive ? exitFilm : enterFilm}
+                  completed={false}
+                  onToggleComplete={next => {
+                    if (next && isFilmActive) exitFilm();
+                    dispatch({ type: 'SET_COMPLETED', completed: next });
+                    if (auth.mode === 'google' && auth.idToken && activeGameId) {
+                      apiRequest(`/sets/${encodeURIComponent(activeGameId)}`, {
+                        method: 'PUT',
+                        idToken: auth.idToken,
+                        body: { completed: next },
+                      }).catch(err => handleCloudError(err, 'save completed'));
+                    }
+                  }}
+                />
+
+                {/* Single persistent wrapper so toggling Normal / Side-by-Side / Overlay never remounts the YouTube iframe. */}
+                <div
+                  className={
+                    isFilmActive
+                      ? 'relative grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)_auto] gap-2'
+                      : 'flex flex-col gap-4'
+                  }
+                  style={
+                    isFilmActive && !isOverlay
+                      ? { gridTemplateColumns: '320px minmax(0, 1fr)' }
+                      : undefined
+                  }
+                >
+                  {/* Slot 1: ActionGrid (normal full grid OR compact left panel OR floating overlay) */}
+                  <div
+                    className={
+                      isFilmActive
+                        ? isOverlay
+                          ? 'pointer-events-none absolute left-2 top-11 bottom-14 z-20 flex flex-col justify-start overflow-hidden'
+                          : 'col-start-1 row-start-1 min-h-0'
+                        : 'order-1'
+                    }
+                  >
+                    <ActionGrid
+                      status={status}
+                      currentRally={state.currentRally}
+                      maxHeight="max(260px, calc(100vh - 15rem))"
+                      teamNames={state.teamNames}
+                      dispatch={dispatch}
+                      onOpenRoster={openRoster}
+                      showToast={showToast}
+                      compact={isFilmActive}
+                      overlay={isOverlay}
+                    />
+                  </div>
+
+                  {/* Slot 2: StagingBar */}
+                  <div
+                    className={
+                      isFilmActive
+                        ? 'col-span-full row-start-2 min-w-0'
+                        : 'order-2'
+                    }
+                  >
+                    <StagingBar
+                      currentRally={state.currentRally}
+                      playersById={playersById}
+                      rallyNumber={state.rallies.length + 1}
+                      hasRallies={state.rallies.length > 0}
+                      dispatch={dispatch}
+                      onUndoRally={undoRally}
+                      compact={isFilmActive}
+                      onOpenStats={openStats}
+                    />
+                  </div>
+
+                  {/* Slot 3: VideoPanel (stays mounted in the same slot across all modes!) */}
+                  <div
+                    className={
+                      isFilmActive
+                        ? isOverlay
+                          ? 'col-start-1 row-start-1 flex min-h-0 min-w-0 flex-col'
+                          : 'col-start-2 row-start-1 flex min-h-0 min-w-0 flex-col'
+                        : 'order-4'
+                    }
+                  >
+                    <VideoPanel
+                      video={state.video}
+                      onChange={patch => dispatch({ type: 'SET_VIDEO', patch })}
+                      filmMode={isFilmActive}
+                      onEnterFilm={enterFilm}
+                      onExitFilm={exitFilm}
+                      onSetLayout={setVideoLayout}
+                    />
+                  </div>
+
+                  {/* Slot 4: StatsSection (hidden in Film Mode — accessible via StatsDrawer) */}
+                  <div className={isFilmActive ? 'hidden' : 'order-3'}>
+                    <StatsSection table={table} teamNames={state.teamNames} score={score} rallyCount={state.rallies.length} showToast={showToast} />
+                  </div>
+
+                  {/* Slot 5: RallyHistory (hidden in Film Mode — accessible via StatsDrawer) */}
+                  <div className={isFilmActive ? 'hidden' : 'order-5'}>
+                    <RallyHistory rallies={state.rallies} playersById={playersById} teamNames={state.teamNames} />
+                  </div>
+                </div>
+
+                {!isFilmActive && (
+                  <footer className="pb-6 pt-2 text-center text-xs text-slate-400">
+                    All data is stored only in this browser (localStorage). Nothing is sent to any server.
+                  </footer>
+                )}
+              </>
+            )}
           </main>
 
           <RosterDrawer open={rosterOpen} onClose={closeRoster} state={state} status={status} dispatch={dispatch} />
+          <StatsDrawer
+            open={statsOpen}
+            onClose={closeStats}
+            table={table}
+            teamNames={state.teamNames}
+            score={score}
+            rallies={state.rallies}
+            playersById={playersById}
+            showToast={showToast}
+          />
           <ResetModal
             open={resetOpen}
             onCancel={cancelReset}
             onConfirm={clearRoster => {
               dispatch({ type: 'RESET', clearRoster });
+              if (clearRoster) setSetupConfirmed(false);
               setResetOpen(false);
               showToast('Match reset');
             }}
