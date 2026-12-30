@@ -2135,7 +2135,7 @@
       }
     }
 
-    function GameCard({ game, onOpen, selected = false, onToggleSelect, onRemoveFromFolder, removeLabel, contextLabel }) {
+    function GameCard({ game, onOpen, selected = false, onToggleSelect, onRemoveFromFolder, removeLabel, contextLabel, draggable = false, onDragStart, onDragEnd, isDragging = false }) {
       const summary = useMemo(() => summarizeGame(game), [game]);
       const teamNames = game.state?.teamNames || DEFAULT_TEAM_NAMES;
       const usWinning = summary.us > summary.opp;
@@ -2143,11 +2143,16 @@
 
       return (
         <article
+          draggable={draggable}
+          onDragStart={draggable ? onDragStart : undefined}
+          onDragEnd={draggable ? onDragEnd : undefined}
           onClick={() => onOpen(game.id)}
           role="button"
           tabIndex={0}
           onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(game.id); } }}
-          className={`group relative flex cursor-pointer flex-col justify-between rounded-2xl p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+          className={`group relative flex flex-col justify-between rounded-2xl p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+            draggable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+          } ${isDragging ? 'opacity-50' : ''} ${
             selected
               ? 'bg-emerald-50/50 ring-2 ring-emerald-500'
               : 'bg-white ring-1 ring-slate-200 hover:ring-slate-300'
@@ -2241,7 +2246,11 @@
       );
     }
 
-    function FolderCard({ kind, item, sets, gamesCount = 0, onOpen, selected = false, onToggleSelect, onRemoveFromFolder, removeLabel }) {
+    function FolderCard({
+      kind, item, sets, gamesCount = 0, onOpen, selected = false, onToggleSelect, onRemoveFromFolder, removeLabel,
+      draggable = false, onDragStart, onDragEnd, isDragging = false,
+      isDropTarget = false, onDragOver, onDragLeave, onDrop,
+    }) {
       const isTourn = kind === 'tournament';
       const totalRallies = useMemo(
         () => sets.reduce((sum, s) => sum + (s.state?.rallies?.length || 0), 0),
@@ -2253,18 +2262,30 @@
 
       return (
         <article
+          draggable={draggable}
+          onDragStart={draggable ? onDragStart : undefined}
+          onDragEnd={draggable ? onDragEnd : undefined}
+          onDragOver={onDragOver}
+          onDragLeave={onDragLeave}
+          onDrop={onDrop}
           onClick={() => onOpen(kind, item.id)}
           role="button"
           tabIndex={0}
           onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(kind, item.id); } }}
-          className={`group flex cursor-pointer flex-col justify-between rounded-2xl p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md focus:outline-none focus:ring-2 ${
-            selected
+          className={`group flex flex-col justify-between rounded-2xl p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md focus:outline-none focus:ring-2 ${
+            draggable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+          } ${isDragging ? 'opacity-50' : ''} ${
+            isDropTarget
               ? isTourn
-                ? 'bg-gradient-to-br from-amber-100/70 to-amber-50/40 ring-2 ring-amber-500 focus:ring-amber-500'
-                : 'bg-gradient-to-br from-sky-100/70 to-sky-50/40 ring-2 ring-sky-500 focus:ring-sky-500'
-              : isTourn
-                ? 'bg-gradient-to-br from-amber-50/70 to-white ring-1 ring-amber-200 hover:ring-amber-300 focus:ring-amber-500'
-                : 'bg-gradient-to-br from-sky-50/70 to-white ring-1 ring-sky-200 hover:ring-sky-300 focus:ring-sky-500'
+                ? 'bg-amber-100/80 ring-2 ring-dashed ring-amber-500 scale-[1.01]'
+                : 'bg-sky-100/80 ring-2 ring-dashed ring-sky-500 scale-[1.01]'
+              : selected
+                ? isTourn
+                  ? 'bg-gradient-to-br from-amber-100/70 to-amber-50/40 ring-2 ring-amber-500 focus:ring-amber-500'
+                  : 'bg-gradient-to-br from-sky-100/70 to-sky-50/40 ring-2 ring-sky-500 focus:ring-sky-500'
+                : isTourn
+                  ? 'bg-gradient-to-br from-amber-50/70 to-white ring-1 ring-amber-200 hover:ring-amber-300 focus:ring-amber-500'
+                  : 'bg-gradient-to-br from-sky-50/70 to-white ring-1 ring-sky-200 hover:ring-sky-300 focus:ring-sky-500'
           }`}
         >
           <div>
@@ -2693,6 +2714,8 @@
       };
 
       const clearSelection = () => setSelectedKeys(new Set());
+      const [dragItem, setDragItem] = useState(null); // { kind: 'set'|'game', ids: string[] } | null
+      const [dropTargetKey, setDropTargetKey] = useState(null);
 
       const { selectedSetIds, selectedGameIds, selectedTournamentIds } = useMemo(() => {
         const setIds = [];
@@ -2736,6 +2759,131 @@
         return Boolean(s.tournamentId || game?.tournamentId);
       });
       const anySelectedGameHasTournament = selectedGames.some(g => Boolean(g.tournamentId));
+
+      const canDropOnFolder = (targetKind, targetItem) => {
+        if (!dragItem) return false;
+        if (targetKind === 'game') {
+          if (dragItem.kind !== 'set') return false;
+          return dragItem.ids.every(id => {
+            const s = sets.find(x => x.id === id);
+            return s && !s.gameId;
+          });
+        }
+        if (targetKind === 'tournament') {
+          if (dragItem.kind === 'game') {
+            return dragItem.ids.every(id => {
+              const g = gamesById.get(id);
+              return g && !g.tournamentId;
+            });
+          }
+          if (dragItem.kind === 'set') {
+            return dragItem.ids.every(id => {
+              const s = sets.find(x => x.id === id);
+              if (!s || s.gameId || s.tournamentId) return false;
+              return true;
+            });
+          }
+        }
+        return false;
+      };
+
+      const startDrag = (kind, id, e) => {
+        const key = `${kind}:${id}`;
+        const ids = selectedKeys.has(key)
+          ? (kind === 'set' ? selectedSetIds : selectedGameIds)
+          : [id];
+        setDragItem({ kind, ids });
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          try { e.dataTransfer.setData('text/plain', JSON.stringify({ kind, ids })); } catch {}
+        }
+      };
+
+      const endDrag = () => {
+        setDragItem(null);
+        setDropTargetKey(null);
+      };
+
+      const removeDropAction = useMemo(() => {
+        if (!dragItem) return null;
+        if (dragItem.kind === 'set') {
+          const draggedSets = dragItem.ids.map(id => sets.find(x => x.id === id)).filter(Boolean);
+          if (!draggedSets.length) return null;
+          if (draggedSets.every(s => Boolean(s.gameId))) {
+            return {
+              type: 'remove-set-from-game',
+              label: `remove ${draggedSets.length === 1 ? 'set' : `${draggedSets.length} sets`} from game`,
+            };
+          }
+          if (draggedSets.every(s => Boolean(s.tournamentId) && !s.gameId)) {
+            return {
+              type: 'remove-set-from-tournament',
+              label: `remove ${draggedSets.length === 1 ? 'set' : `${draggedSets.length} sets`} from tournament`,
+            };
+          }
+          return null;
+        }
+        if (dragItem.kind === 'game') {
+          const draggedGames = dragItem.ids.map(id => gamesById.get(id)).filter(Boolean);
+          if (!draggedGames.length) return null;
+          if (draggedGames.every(g => Boolean(g.tournamentId))) {
+            return {
+              type: 'remove-game-from-tournament',
+              label: `remove ${draggedGames.length === 1 ? 'game' : `${draggedGames.length} games`} from tournament`,
+            };
+          }
+        }
+        return null;
+      }, [dragItem, sets, gamesById]);
+
+      const handleRemoveDrop = (e) => {
+        e.preventDefault();
+        if (!removeDropAction || !dragItem) {
+          endDrag();
+          return;
+        }
+        if (removeDropAction.type === 'remove-set-from-game') {
+          dragItem.ids.forEach(id => onRemoveSetFromGame(id));
+        } else if (removeDropAction.type === 'remove-set-from-tournament') {
+          dragItem.ids.forEach(id => onRemoveSetFromTournament(id));
+        } else if (removeDropAction.type === 'remove-game-from-tournament') {
+          dragItem.ids.forEach(id => onRemoveGameFromTournament(id));
+        }
+        clearSelection();
+        endDrag();
+      };
+
+      const handleFolderDragOver = (targetKind, targetItem, e) => {
+        if (!canDropOnFolder(targetKind, targetItem)) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        const key = `${targetKind}:${targetItem.id}`;
+        if (dropTargetKey !== key) setDropTargetKey(key);
+      };
+
+      const handleFolderDragLeave = (targetKind, targetItem, e) => {
+        if (e.currentTarget && e.relatedTarget && e.currentTarget.contains(e.relatedTarget)) return;
+        const key = `${targetKind}:${targetItem.id}`;
+        if (dropTargetKey === key) setDropTargetKey(null);
+      };
+
+      const handleFolderDrop = (targetKind, targetItem, e) => {
+        e.preventDefault();
+        const key = `${targetKind}:${targetItem.id}`;
+        if (dropTargetKey === key) setDropTargetKey(null);
+        if (!canDropOnFolder(targetKind, targetItem)) {
+          endDrag();
+          return;
+        }
+        if (targetKind === 'game') {
+          onAssignSetsToGame(dragItem.ids, { gameId: targetItem.id, tournamentId: targetItem.tournamentId || null });
+        } else if (targetKind === 'tournament') {
+          if (dragItem.kind === 'game') onAssignGamesToTournament(dragItem.ids, { tournamentId: targetItem.id });
+          else if (dragItem.kind === 'set') onAssignSetsToTournament(dragItem.ids, { tournamentId: targetItem.id });
+        }
+        clearSelection();
+        endDrag();
+      };
 
       const ungroupedSets = useMemo(
         () => sets.filter(s => !s.gameId && !s.tournamentId),
@@ -2997,6 +3145,14 @@
                           selected={selectedKeys.has(`game:${g.id}`)}
                           onToggleSelect={id => toggleSelect('game', id)}
                           onOpen={handleOpenFolder}
+                          draggable={true}
+                          isDragging={dragItem?.kind === 'game' && dragItem.ids.includes(g.id)}
+                          onDragStart={e => startDrag('game', g.id, e)}
+                          onDragEnd={endDrag}
+                          isDropTarget={dropTargetKey === `game:${g.id}`}
+                          onDragOver={e => handleFolderDragOver('game', g, e)}
+                          onDragLeave={e => handleFolderDragLeave('game', g, e)}
+                          onDrop={e => handleFolderDrop('game', g, e)}
                         />
                       ))}
                     </div>
@@ -3031,6 +3187,10 @@
                           selected={selectedKeys.has(`set:${s.id}`)}
                           onToggleSelect={id => toggleSelect('set', id)}
                           onOpen={onOpenGame}
+                          draggable={true}
+                          isDragging={dragItem?.kind === 'set' && dragItem.ids.includes(s.id)}
+                          onDragStart={e => startDrag('set', s.id, e)}
+                          onDragEnd={endDrag}
                         />
                       ))}
                     </div>
@@ -3119,6 +3279,10 @@
                           selected={selectedKeys.has(`tournament:${t.id}`)}
                           onToggleSelect={id => toggleSelect('tournament', id)}
                           onOpen={handleOpenFolder}
+                          isDropTarget={dropTargetKey === `tournament:${t.id}`}
+                          onDragOver={e => handleFolderDragOver('tournament', t, e)}
+                          onDragLeave={e => handleFolderDragLeave('tournament', t, e)}
+                          onDrop={e => handleFolderDrop('tournament', t, e)}
                         />
                       );
                     })}
@@ -3132,6 +3296,14 @@
                         selected={selectedKeys.has(`game:${g.id}`)}
                         onToggleSelect={id => toggleSelect('game', id)}
                         onOpen={handleOpenFolder}
+                        draggable={true}
+                        isDragging={dragItem?.kind === 'game' && dragItem.ids.includes(g.id)}
+                        onDragStart={e => startDrag('game', g.id, e)}
+                        onDragEnd={endDrag}
+                        isDropTarget={dropTargetKey === `game:${g.id}`}
+                        onDragOver={e => handleFolderDragOver('game', g, e)}
+                        onDragLeave={e => handleFolderDragLeave('game', g, e)}
+                        onDrop={e => handleFolderDrop('game', g, e)}
                       />
                     ))}
 
@@ -3143,6 +3315,10 @@
                         onToggleSelect={id => toggleSelect('set', id)}
                         onOpen={onOpenGame}
                         contextLabel={filter === 'sets' ? getSetContext(s).label : undefined}
+                        draggable={true}
+                        isDragging={dragItem?.kind === 'set' && dragItem.ids.includes(s.id)}
+                        onDragStart={e => startDrag('set', s.id, e)}
+                        onDragEnd={endDrag}
                       />
                     ))}
                   </div>
@@ -3150,6 +3326,31 @@
               </>
             )}
           </main>
+
+          {removeDropAction && (
+            <div className="pointer-events-none fixed inset-x-0 top-16 z-40 flex justify-center px-4">
+              <div
+                onDragOver={e => {
+                  e.preventDefault();
+                  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+                  if (dropTargetKey !== '__remove__') setDropTargetKey('__remove__');
+                }}
+                onDragLeave={e => {
+                  if (e.currentTarget && e.relatedTarget && e.currentTarget.contains(e.relatedTarget)) return;
+                  if (dropTargetKey === '__remove__') setDropTargetKey(null);
+                }}
+                onDrop={handleRemoveDrop}
+                className={`pointer-events-auto flex items-center gap-2.5 rounded-2xl border-2 border-dashed px-6 py-3.5 text-sm font-bold shadow-2xl backdrop-blur-sm transition ${
+                  dropTargetKey === '__remove__'
+                    ? 'scale-105 border-amber-500 bg-amber-600 text-white'
+                    : 'border-amber-400 bg-slate-900/95 text-amber-200'
+                }`}
+              >
+                <span aria-hidden="true" className="text-lg leading-none">↑</span>
+                <span>Drop here to {removeDropAction.label}</span>
+              </div>
+            </div>
+          )}
 
           {groupModal && (
             <GroupSetsModal
